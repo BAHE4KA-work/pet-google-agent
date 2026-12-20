@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 DEFAULT_RULES_SEED: tuple[tuple[str, str, dict[str, Any] | list[Any], str], ...] = (
     (
@@ -203,6 +203,20 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_ts
     ON audit_log (ts DESC);
 """
 
+MIGRATION_V2_SQL = """
+CREATE TRIGGER IF NOT EXISTS trg_audit_log_no_update
+BEFORE UPDATE ON audit_log
+BEGIN
+    SELECT RAISE(ABORT, 'audit_log is append-only: UPDATE forbidden');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_audit_log_no_delete
+BEFORE DELETE ON audit_log
+BEGIN
+    SELECT RAISE(ABORT, 'audit_log is append-only: DELETE forbidden');
+END;
+"""
+
 
 class Database:
     """Thread-safe SQLite WAL database manager with startup migrations."""
@@ -262,6 +276,11 @@ class Database:
                             """,
                             (key, scope, json.dumps(value, ensure_ascii=False), mode, now),
                         )
+                    tx.execute("PRAGMA user_version = 1;")
+                current_version = 1
+            if current_version < 2:
+                conn.executescript(MIGRATION_V2_SQL)
+                with self.transaction() as tx:
                     tx.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
                 current_version = SCHEMA_VERSION
         return current_version

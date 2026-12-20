@@ -79,6 +79,7 @@ def test_rules_evaluate_strictest_precedence_wins(
 def test_lowering_rule_protection_requires_confirm_token(
     client: TestClient,
     auth_headers: dict[str, str],
+    owner_headers: dict[str, str],
 ) -> None:
     # Tightening / adding a muted sender works without confirm_token
     eff = client.get("/rules/effective", headers=auth_headers).json()
@@ -121,7 +122,7 @@ def test_lowering_rule_protection_requires_confirm_token(
         },
         headers=auth_headers,
     ).json()
-    client.post(f"/approvals/{apr['id']}/confirm", headers=auth_headers)
+    assert client.post(f"/approvals/{apr['id']}/confirm", headers=owner_headers).status_code == 200
 
     allowed = client.post(
         "/rules/set",

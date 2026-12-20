@@ -44,8 +44,11 @@ def test_non_allowlisted_mailbox_returns_403_and_audits(
     assert resp_sync.status_code == 403
 
     audits = services.security.list_audit(limit=10)
+    domain = forbidden_account.split("@", 1)[1]
     assert any(
-        a["target"] == forbidden_account and "mail_account_not_in_allowlist" in a["result"]
+        "***@" + domain in a["target"]
+        and forbidden_account not in a["target"]
+        and "mail_account_not_in_allowlist" in a["result"]
         for a in audits
     )
 

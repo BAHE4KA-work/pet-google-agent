@@ -14,7 +14,9 @@ from hub.main import create_app
 from hub.modules.tg_gateway import MockTelegramTransport
 from hub.services import HubServices, build_services
 
-TEST_API_KEY = "test-super-secret-hub-api-key-12345"
+TEST_API_KEY = "test-hub-api-key-0123456789abcdef0123456789abcdef"
+TEST_OWNER_CONFIRM_TOKEN = "owner-confirm-token-fedcba9876543210fedcba9876543210"
+TEST_TG_WEBHOOK_SECRET = "test-tg-webhook-secret-9876543210"
 TEST_OWNER_TG_ID = 555123456
 TEST_ALLOWED_ACCOUNTS = (
     "primary@example.com",
@@ -34,6 +36,7 @@ def test_settings(tmp_path: Path) -> Settings:
         hub_db_path=tmp_path / "data" / "hub.db",
         hub_timezone="Europe/Moscow",
         hub_api_key=SecretStr(TEST_API_KEY),
+        owner_confirm_token=SecretStr(TEST_OWNER_CONFIRM_TOKEN),
         approval_ttl_minutes=10,
         scheduler_enabled=False,
         mail_allowlist=TEST_ALLOWED_ACCOUNTS,
@@ -42,7 +45,7 @@ def test_settings(tmp_path: Path) -> Settings:
         tg_mock_mode=True,
         owner_telegram_id=TEST_OWNER_TG_ID,
         tg_channel_username="example_channel",
-        tg_webhook_secret=SecretStr("test-tg-webhook-secret"),
+        tg_webhook_secret=SecretStr(TEST_TG_WEBHOOK_SECRET),
         pulse_github_user="dev-user",
         pulse_modrinth_user="mod-author",
         pulse_hf_user="hf-author",
@@ -70,6 +73,16 @@ def services(test_settings: Settings, tg_transport: MockTelegramTransport) -> Hu
 @pytest.fixture()
 def auth_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {TEST_API_KEY}"}
+
+
+@pytest.fixture()
+def owner_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {TEST_OWNER_CONFIRM_TOKEN}"}
+
+
+@pytest.fixture()
+def webhook_headers() -> dict[str, str]:
+    return {"X-Telegram-Bot-Api-Secret-Token": TEST_TG_WEBHOOK_SECRET}
 
 
 @pytest.fixture()

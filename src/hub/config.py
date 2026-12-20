@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 from pathlib import Path
 from typing import Annotated
@@ -46,6 +47,27 @@ def _parse_csv_strings(value: object) -> tuple[str, ...]:
     return tuple(dict.fromkeys(items))
 
 
+_PLACEHOLDER_MARKERS: tuple[str, ...] = (
+    "change-me",
+    "changeme",
+    "placeholder",
+    "your-secret",
+    "replace-me",
+    "insecure",
+)
+
+
+def _validate_strong_secret(value: str, *, name: str) -> None:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{name} must be set (cannot be empty).")
+    low = stripped.lower()
+    if any(marker in low for marker in _PLACEHOLDER_MARKERS):
+        raise ValueError(f"{name} cannot use a placeholder value.")
+    if len(stripped) < 32:
+        raise ValueError(f"{name} must be at least 32 characters long.")
+
+
 class Settings(BaseSettings):
     """Application settings loaded strictly from environment / .env (zero personal data in code)."""
 
@@ -62,7 +84,9 @@ class Settings(BaseSettings):
     hub_db_path: Path = Field(default=Path("./data/hub.db"))
     hub_timezone: str = Field(default="Europe/Moscow")
     hub_log_level: str = Field(default="INFO")
-    hub_api_key: SecretStr = Field(default=SecretStr("change-me-generate-a-long-random-secret"))
+    hub_api_key: SecretStr = Field(default=SecretStr(""))
+    owner_confirm_token: SecretStr | None = Field(default=None)
+    hub_allow_insecure_dev_key: bool = Field(default=False)
     approval_ttl_minutes: int = Field(default=10, ge=1, le=120)
     scheduler_enabled: bool = Field(default=True)
 
@@ -129,7 +153,19 @@ class Settings(BaseSettings):
         return _parse_csv_strings(value)
 
     @model_validator(mode="after")
-    def _enforce_blocklist_precedence(self) -> Settings:
+    def _enforce_security_invariants(self) -> Settings:
+        if not self.hub_allow_insecure_dev_key:
+            _validate_strong_secret(self.hub_api_key.get_secret_value(), name="HUB_API_KEY")
+
+        if self.owner_confirm_token is not None:
+            owner_raw = self.owner_confirm_token.get_secret_value().strip()
+            if owner_raw:
+                if not self.hub_allow_insecure_dev_key:
+                    _validate_strong_secret(owner_raw, name="OWNER_CONFIRM_TOKEN")
+                api_raw = self.hub_api_key.get_secret_value().strip()
+                if api_raw and hmac.compare_digest(owner_raw, api_raw):
+                    raise ValueError("OWNER_CONFIRM_TOKEN must be distinct from HUB_API_KEY.")
+
         overlap = set(self.mail_allowlist) & set(self.mail_blocklist)
         if overlap:
             blocked = ", ".join(sorted(overlap))
