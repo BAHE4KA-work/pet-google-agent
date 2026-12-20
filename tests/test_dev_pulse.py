@@ -110,10 +110,42 @@ def test_pulse_etag_304_429_backoff_and_offline_preservation(
     assert fields["repos[assistant-hub].stars"] == (3, 5)
     assert fields["repos[assistant-hub].open_issues"] == (1, 0)
 
-    # 4. Offline error preserves last valid cached snapshot (v2) and marks partial=True
+    # 4. Offline error preserves last valid cached snapshot (v2) and sanitizes raw exception text
     state["mode"] = "offline"
     r4 = pulse.sync(sources=["github"], actor="test")
     assert r4["partial"] is True
     assert r4["results"]["github"]["status"] == "stale_cached"
+    assert r4["results"]["github"]["error"] == "upstream_network_error"
+    assert "network down" not in r4["errors"][0]["error"]
     snap = pulse.get_snapshot(sources=["github"], actor="test")
     assert snap["snapshots"]["github"]["dev-user"]["payload"]["repos"][0]["stars"] == 5
+
+
+def test_pulse_url_quotes_usernames_safely(
+    services: HubServices,
+    test_settings: Settings,
+) -> None:
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(200, json=[])
+
+    cfg = test_settings.model_copy(
+        update={
+            "pulse_mock_mode": False,
+            "pulse_github_user": "user/../../evil?x=1",
+            "pulse_modrinth_user": "mod user/1",
+            "pulse_hf_user": "hf&author=bad",
+        }
+    )
+    pulse = DevPulseService(
+        cfg,
+        services.db,
+        services.security,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    pulse.sync(sources=["github", "modrinth", "hf"], actor="test")
+    assert any("user%2F..%2F..%2Fevil%3Fx%3D1" in u for u in requested_urls)
+    assert any("mod%20user%2F1" in u for u in requested_urls)
+    assert any("hf%26author%3Dbad" in u for u in requested_urls)

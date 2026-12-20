@@ -6,6 +6,7 @@ import json
 import time
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -14,6 +15,17 @@ from hub.db import Database
 from hub.security import SecurityService, ValidationHubError
 
 VALID_PULSE_SOURCES: frozenset[str] = frozenset({"github", "modrinth", "hf", "quotas"})
+
+
+def _safe_error_code(exc: Exception) -> str:
+    """Map upstream exceptions to safe error codes without leaking raw URLs/tokens/tracebacks."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"upstream_http_{exc.response.status_code}"
+    if isinstance(exc, httpx.TimeoutException):
+        return "upstream_timeout"
+    if isinstance(exc, httpx.HTTPError):
+        return "upstream_network_error"
+    return f"upstream_{type(exc).__name__}"
 
 
 def _flatten_snapshot(obj: Any, prefix: str = "") -> dict[str, Any]:
@@ -205,11 +217,11 @@ class DevPulseService:
             headers["If-None-Match"] = prev_etag
 
         if source == "github":
-            user = self.settings.pulse_github_user
+            user = self.settings.pulse_github_user.strip()
             if self.settings.pulse_github_token:
                 headers["Authorization"] = f"Bearer {self.settings.pulse_github_token.get_secret_value()}"
             headers["Accept"] = "application/vnd.github+json"
-            url = f"https://api.github.com/users/{user}/repos?sort=updated&per_page=30"
+            url = f"https://api.github.com/users/{quote(user, safe='')}/repos?sort=updated&per_page=30"
             resp = self._request_with_backoff(url, headers=headers)
             if resp.status_code == 304:
                 return (user, None, prev_etag, True)
@@ -227,8 +239,8 @@ class DevPulseService:
             return (user, {"repos": repos}, resp.headers.get("ETag"), False)
 
         if source == "modrinth":
-            user = self.settings.pulse_modrinth_user
-            url = f"https://api.modrinth.com/v2/user/{user}/projects"
+            user = self.settings.pulse_modrinth_user.strip()
+            url = f"https://api.modrinth.com/v2/user/{quote(user, safe='')}/projects"
             resp = self._request_with_backoff(url, headers=headers)
             if resp.status_code == 304:
                 return (user, None, prev_etag, True)
@@ -246,10 +258,10 @@ class DevPulseService:
             return (user, {"projects": projects}, resp.headers.get("ETag"), False)
 
         if source == "hf":
-            user = self.settings.pulse_hf_user
+            user = self.settings.pulse_hf_user.strip()
             if self.settings.pulse_hf_token:
                 headers["Authorization"] = f"Bearer {self.settings.pulse_hf_token.get_secret_value()}"
-            url = f"https://huggingface.co/api/models?author={user}&limit=30"
+            url = f"https://huggingface.co/api/models?author={quote(user, safe='')}&limit=30"
             resp = self._request_with_backoff(url, headers=headers)
             if resp.status_code == 304:
                 return (user, None, prev_etag, True)
@@ -289,12 +301,13 @@ class DevPulseService:
             try:
                 target, payload, new_etag, not_modified = self._fetch_source(source, prev_etag)
             except Exception as exc:
-                # Preserve last valid cached snapshot when offline / 429 exhausted
-                errors.append({"source": source, "target": target, "error": str(exc)})
+                # Preserve last valid cached snapshot when offline / 429 exhausted (no raw str(exc) leak)
+                err_code = _safe_error_code(exc)
+                errors.append({"source": source, "target": target, "error": err_code})
                 results[source] = {
                     "status": "stale_cached" if prev else "error",
                     "has_cached_snapshot": prev is not None,
-                    "error": str(exc),
+                    "error": err_code,
                 }
                 continue
 

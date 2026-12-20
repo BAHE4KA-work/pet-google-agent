@@ -149,18 +149,47 @@ def test_config_rejects_overlap_between_allowlist_and_blocklist(blocked_email: s
         )
 
 
-def test_config_mail_passwords_json_and_positional_slots() -> None:
+def test_config_mail_passwords_json_validation() -> None:
     cfg = Settings(
         _env_file=None,
         hub_api_key=SecretStr(TEST_API_KEY),
         mail_allowlist="primary@example.com,study@example.com",
         mail_blocklist="secondary1@example.com",
-        mail_account_1_password=SecretStr("slot-pass-123456"),
-        mail_passwords_json=SecretStr('{"study@example.com": "json-pass-654321"}'),
+        mail_passwords_json=SecretStr(
+            '{"primary@example.com": "pass-one-123456", "study@example.com": "pass-two-654321"}'
+        ),
     )
-    assert cfg.get_mail_password("primary@example.com") == "slot-pass-123456"
-    assert cfg.get_mail_password("study@example.com") == "json-pass-654321"
+    assert cfg.get_mail_password("primary@example.com") == "pass-one-123456"
+    assert cfg.get_mail_password("study@example.com") == "pass-two-654321"
     assert cfg.get_mail_password("secondary1@example.com") is None
+
+    # Invalid JSON fails fast at config load time
+    with pytest.raises(ValidationError, match="MAIL_PASSWORDS_JSON"):
+        Settings(
+            _env_file=None,
+            hub_api_key=SecretStr(TEST_API_KEY),
+            mail_passwords_json=SecretStr("{broken-json"),
+        )
+
+    # Blocked account inside MAIL_PASSWORDS_JSON fails fast
+    with pytest.raises(ValidationError, match="blocked"):
+        Settings(
+            _env_file=None,
+            hub_api_key=SecretStr(TEST_API_KEY),
+            mail_allowlist="primary@example.com",
+            mail_blocklist="secondary1@example.com",
+            mail_passwords_json=SecretStr('{"secondary1@example.com": "secret-pass"}'),
+        )
+
+
+@pytest.mark.parametrize("bad_repo", ["only-one-part", "a/b/c", "../evil/repo", "bad space/repo"])
+def test_config_rejects_invalid_github_dispatch_repo(bad_repo: str) -> None:
+    with pytest.raises(ValidationError, match="GITHUB_DISPATCH_REPO"):
+        Settings(
+            _env_file=None,
+            hub_api_key=SecretStr(TEST_API_KEY),
+            github_dispatch_repo=bad_repo,
+        )
 
 
 def test_config_rejects_non_localhost_local_bridge_url() -> None:

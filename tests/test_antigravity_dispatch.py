@@ -248,3 +248,56 @@ def test_dispatch_delivery_failure_preserves_confirmed_approval_token(
     ok = dispatch.dispatch_tool_request(request_id=staged["id"], approval_token=token)
     assert ok["request"]["status"] == "dispatched"
     assert services.security.get_approval(token)["status"] == "consumed"
+
+
+def test_scrub_secrets_redacts_base64_and_urlencoded_variants(services: HubServices) -> None:
+    import base64
+    from urllib.parse import quote
+
+    b64_key = base64.b64encode(TEST_API_KEY.encode("utf-8")).decode("ascii")
+    url_key = quote(TEST_API_KEY, safe="")
+    raw = f"raw={TEST_API_KEY} b64={b64_key} url={url_key} gh=ghp_1234567890abcdef123456"
+    scrubbed = services.dispatch._scrub_secrets(raw)
+    assert TEST_API_KEY not in scrubbed
+    assert b64_key not in scrubbed
+    assert url_key not in scrubbed
+    assert "ghp_1234567890" not in scrubbed
+
+
+@pytest.mark.parametrize(
+    "bad_pr_url",
+    [
+        "http://github.com/dev-user/assistant-hub/pull/1",
+        "https://evil.example/dev-user/assistant-hub/pull/1",
+        "https://github.com/dev-user/assistant-hub/issues/1",
+        "javascript:alert(1)",
+    ],
+)
+def test_mark_done_rejects_invalid_pr_url(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    owner_headers: dict[str, str],
+    bad_pr_url: str,
+) -> None:
+    staged = client.post(
+        "/dispatch/requests",
+        json={
+            "title": f"PR URL validation {abs(hash(bad_pr_url)) % 10000}",
+            "problem": "Validate strict GitHub PR URL.",
+            "target_module": "ledger",
+            "channel": "mock",
+        },
+        headers=auth_headers,
+    ).json()
+    client.post(f"/approvals/{staged['approval_token']}/confirm", headers=owner_headers)
+    client.post(
+        f"/dispatch/requests/{staged['id']}/send",
+        json={"approval_token": staged["approval_token"]},
+        headers=auth_headers,
+    )
+    resp = client.post(
+        f"/dispatch/requests/{staged['id']}/done",
+        json={"pr_url": bad_pr_url, "summary": "test"},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 422

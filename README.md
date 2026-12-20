@@ -28,12 +28,29 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
 Заполни нужные переменные в `.env`:
-- `HUB_API_KEY` — обязательный Bearer-ключ для REST API и Streamable HTTP MCP.
-- `MAIL_ALLOWLIST`, `MAIL_BLOCKLIST`, `MAIL_PASSWORDS_JSON` (или `MAIL_ACCOUNT_1_PASSWORD`..`3`) — разрешённые/заблокированные ящики и App Passwords для read-only IMAP (или `MAIL_MOCK_MODE=true` для локальной отладки).
+- `HUB_API_KEY` — обязательный Bearer-ключ (`>= 32` символов, без плейсхолдеров) для REST API и Streamable HTTP MCP.
+- `OWNER_CONFIRM_TOKEN` — отдельный токен владельца (`>= 32` символов, отличный от `HUB_API_KEY`) для HTTP `POST /approvals/{id}/confirm` и `/reject`. Если не задан — подтверждения работают только через inline-кнопки в Telegram (`OWNER_TELEGRAM_ID`).
+- `MAIL_ALLOWLIST`, `MAIL_BLOCKLIST`, `MAIL_PASSWORDS_JSON` — разрешённые/заблокированные ящики и App Passwords для read-only IMAP (или `MAIL_MOCK_MODE=true` для локальной отладки).
 - `MAIL_UNI_KEYWORDS` — опциональные дополнительные ключевые слова/домены вашего учебного заведения.
 - `TG_BOT_TOKEN`, `OWNER_TELEGRAM_ID`, `TG_CHANNEL_USERNAME` — для Telegram-бота (работает локально через `TG_POLLING_ENABLED=true` без публичного webhook; или `TG_MOCK_MODE=true`).
+- `WHISPER_ENABLED`, `WHISPER_BASE_URL`, `WHISPER_MODEL` — опциональная транскрипция голосовых через `faster-whisper-server` (профиль `whisper` в Compose).
 - `PULSE_GITHUB_USER`, `PULSE_MODRINTH_USER`, `PULSE_HF_USER` + опциональные read-only токены `PULSE_GITHUB_TOKEN`, `PULSE_HF_TOKEN` (или `PULSE_MOCK_MODE=true`).
-- `GITHUB_DISPATCH_REPO`, `GITHUB_DISPATCH_TOKEN` — опциональный репозиторий и scoped-токен только для Issues / веток `feat/*`.
+- `GITHUB_DISPATCH_REPO`, `GITHUB_DISPATCH_TOKEN` — опциональный репозиторий (`owner/repo`) и scoped-токен только для Issues / веток `feat/*`.
+
+### Почта: осознанный выбор IMAP App Passwords (без OAuth2)
+
+Модуль `mail_bridge` сознательно использует `IMAP4_SSL` с **Gmail App Passwords** вместо OAuth2 (`XOAUTH2`):
+- **Local-first без веб-коллбэков:** не нужен Google Cloud Console проект, верификация OAuth-приложения и цикл обновления refresh-токенов.
+- **Жёсткий read-only на уровне протокола:** соединение открывает `INBOX` с `readonly=True` и читает письма через `BODY.PEEK[]` (флаги `\Seen`, `STORE`, `EXPUNGE` не используются).
+- **Безопасная настройка 3 разрешённых и 2 заблокированных ящиков (строго в локальном `.env`):**
+  1. Включите 2FA в нужных Google-аккаунтах и создайте отдельный App Password (16 символов) для каждого из 3 разрешённых ящиков.
+  2. Пропишите в `.env`:
+     ```dotenv
+     MAIL_ALLOWLIST=primary@example.com,study@example.com,work@example.com
+     MAIL_BLOCKLIST=secondary1@example.com,secondary2@example.com
+     MAIL_PASSWORDS_JSON={"primary@example.com":"xxxx xxxx xxxx xxxx","study@example.com":"yyyy yyyy yyyy yyyy","work@example.com":"zzzz zzzz zzzz zzzz"}
+     ```
+  3. Не добавляйте реальные адреса и пароли в репозиторий — `.env` находится в `.gitignore`, а пересечение `MAIL_ALLOWLIST` и `MAIL_BLOCKLIST` блокируется при старте.
 
 ### 2. Запуск через Docker Compose
 
