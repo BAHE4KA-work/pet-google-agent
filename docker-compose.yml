@@ -3,18 +3,30 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        HUB_UID: "${HUB_UID:-1000}"
+        HUB_GID: "${HUB_GID:-1000}"
     container_name: assistant-hub
     restart: unless-stopped
+    user: "${HUB_UID:-1000}:${HUB_GID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     env_file:
       - .env
     environment:
       # Bind inside container so Docker port mapping works while exposing ONLY localhost on host.
-      HUB_HOST: "0.0.0.0"
-      HUB_PORT: "8787"
+      HUB_HOST: "${HUB_CONTAINER_HOST:-0.0.0.0}"
+      HUB_PORT: "${HUB_PORT:-8787}"
       HUB_DB_PATH: "/app/data/hub.db"
       DISPATCH_SPECS_DIR: "/app/docs/specs"
+      TG_POLLING_ENABLED: "${TG_POLLING_ENABLED:-true}"
     ports:
-      - "127.0.0.1:8787:8787"
+      - "127.0.0.1:${HUB_PORT:-8787}:${HUB_PORT:-8787}"
     volumes:
       - ./data:/app/data
       - ./docs/specs:/app/docs/specs
@@ -24,7 +36,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=2)",
+          "import json, os, urllib.request; p = os.environ.get('HUB_PORT', '8787'); d = json.loads(urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=2).read()); assert d.get('status') == 'ok'",
         ]
       interval: 30s
       timeout: 3s
@@ -33,10 +45,14 @@ services:
 
   # Optional Stage 3 profile for local voice transcription (docker compose --profile whisper up -d)
   whisper:
-    image: fedirz/faster-whisper-server:latest-cpu
+    image: fedirz/faster-whisper-server:0.5.0-cpu
     container_name: assistant-hub-whisper
     profiles: ["whisper"]
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:8788:8000"
     volumes:

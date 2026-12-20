@@ -78,7 +78,10 @@ def test_sanitize_audit_text_masks_tokens_passwords_and_emails() -> None:
     assert "[REDACTED_TOKEN]" in sanitized
 
 
-def test_health_endpoint_fast_and_unauthenticated(client: TestClient) -> None:
+def test_health_endpoint_fast_minimal_and_details_authenticated(
+    client: TestClient,
+    auth_headers: dict[str, str],
+) -> None:
     started = time.perf_counter()
     resp = client.get("/health")
     elapsed = time.perf_counter() - started
@@ -86,8 +89,38 @@ def test_health_endpoint_fast_and_unauthenticated(client: TestClient) -> None:
     assert elapsed < 2.0
     body = resp.json()
     assert body["status"] == "ok"
-    assert body["db"]["journal_mode"] == "wal"
-    assert body["db"]["table_count"] == 9
+    # Public /health MUST NOT leak DB table names or internal topology
+    assert "db" not in body
+    assert "tables" not in body
+
+    # Detailed diagnostics require Bearer auth
+    assert client.get("/health/details").status_code == 401
+    det = client.get("/health/details", headers=auth_headers)
+    assert det.status_code == 200
+    assert det.json()["db"]["journal_mode"] == "wal"
+    assert det.json()["db"]["table_count"] == 9
+
+
+def test_online_sqlite_wal_backup_and_checkpoint(services: HubServices, tmp_path) -> None:
+    from scripts.backup_db import run_backup
+
+    services.ledger.upsert_item(
+        title="Backup verification item",
+        item_type="milestone",
+        project_tag="ops",
+        actor="test",
+    )
+    backup_dir = tmp_path / "backups"
+    res = run_backup(db_path=services.db.db_path, out_dir=backup_dir, keep=3, checkpoint=True)
+    assert res["integrity"] == "ok"
+    assert res["size_bytes"] > 0
+    assert res["checkpoint"] is not None
+    backup_file = tmp_path / "backups" / res["backup_path"].split("\\")[-1].split("/")[-1]
+    assert backup_file.exists()
+
+    with sqlite3.connect(str(backup_file)) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM ledger_items").fetchone()[0]
+    assert count == 1
 
 
 def test_bearer_auth_required_and_logged_on_failure(
