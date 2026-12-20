@@ -1,0 +1,42 @@
+services:
+  hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: assistant-hub
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Bind inside container so Docker port mapping works while exposing ONLY localhost on host.
+      HUB_HOST: "0.0.0.0"
+      HUB_PORT: "8787"
+      HUB_DB_PATH: "/app/data/hub.db"
+      DISPATCH_SPECS_DIR: "/app/docs/specs"
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./data:/app/data
+      - ./docs/specs:/app/docs/specs
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=2)",
+        ]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # Optional Stage 3 profile for local voice transcription (docker compose --profile whisper up -d)
+  whisper:
+    image: fedirz/faster-whisper-server:latest-cpu
+    container_name: assistant-hub-whisper
+    profiles: ["whisper"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8788:8000"
