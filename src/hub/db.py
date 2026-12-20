@@ -307,3 +307,41 @@ class Database:
             "tables": tables,
             "table_count": len(tables),
         }
+
+    def checkpoint_wal(self, mode: str = "TRUNCATE") -> dict[str, int]:
+        """Run a WAL checkpoint to keep -wal file bounded during long uptime."""
+        safe_mode = mode.upper()
+        if safe_mode not in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}:
+            raise ValueError(f"Unsupported WAL checkpoint mode: {mode}")
+        with self.connection() as conn:
+            row = conn.execute(f"PRAGMA wal_checkpoint({safe_mode});").fetchone()
+        return {
+            "busy": int(row[0]) if row else 0,
+            "log_frames": int(row[1]) if row else 0,
+            "checkpointed_frames": int(row[2]) if row else 0,
+        }
+
+    def backup_to(self, dest_path: Path, *, checkpoint: bool = True) -> dict[str, Any]:
+        """Create an online WAL-consistent SQLite backup and verify PRAGMA integrity_check."""
+        target = Path(dest_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            target.unlink()
+
+        with self.connection() as src_conn:
+            dst_conn = sqlite3.connect(str(target), timeout=10.0)
+            try:
+                src_conn.backup(dst_conn)
+                integrity = str(dst_conn.execute("PRAGMA integrity_check;").fetchone()[0])
+            finally:
+                dst_conn.close()
+
+        checkpoint_stats = self.checkpoint_wal("TRUNCATE") if checkpoint else None
+        if integrity.lower() != "ok":
+            raise RuntimeError(f"Backup integrity check failed: {integrity}")
+        return {
+            "backup_path": str(target),
+            "size_bytes": target.stat().st_size,
+            "integrity": integrity,
+            "checkpoint": checkpoint_stats,
+        }

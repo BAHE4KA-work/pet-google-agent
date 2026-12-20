@@ -185,6 +185,12 @@ def create_app(
         except Exception:
             logger.exception("Scheduled tg_flush_queue failed")
 
+    def _job_wal_checkpoint() -> None:
+        try:
+            svc.db.checkpoint_wal("TRUNCATE")
+        except Exception:
+            logger.exception("Scheduled SQLite WAL checkpoint failed")
+
     polling_stop = asyncio.Event()
     polling_task: asyncio.Task[None] | None = None
 
@@ -237,6 +243,13 @@ def create_app(
                 id="tg_flush_queue",
                 replace_existing=True,
             )
+            scheduler.add_job(
+                _job_wal_checkpoint,
+                trigger="interval",
+                hours=6,
+                id="wal_checkpoint",
+                replace_existing=True,
+            )
             scheduler.start()
         if svc.tg.should_run_polling():
             polling_task = asyncio.create_task(_tg_polling_loop(), name="tg-long-polling")
@@ -248,7 +261,7 @@ def create_app(
             with suppress(asyncio.CancelledError):
                 await polling_task
         if scheduler.running:
-            scheduler.shutdown(wait=False)
+            scheduler.shutdown(wait=True)
 
     app = FastAPI(
         title="Personal Assistant Hub",
@@ -289,6 +302,17 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, Any]:
+        """Minimal public health probe (intentionally hides DB table list & internal details)."""
+        db_status = svc.db.health_check()
+        ok = bool(db_status["ok"]) and db_status["journal_mode"] == "wal"
+        return {
+            "status": "ok" if ok else "degraded",
+            "version": __version__,
+        }
+
+    @app.get("/health/details")
+    def health_details(_actor: str = Depends(require_auth)) -> dict[str, Any]:
+        """Authenticated diagnostic health view."""
         db_status = svc.db.health_check()
         return {
             "status": "ok" if db_status["ok"] else "degraded",
