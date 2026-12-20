@@ -6,6 +6,7 @@ import json
 import re
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
@@ -13,7 +14,7 @@ import httpx
 from hub.config import Settings
 from hub.db import Database
 from hub.modules.rules_engine import RulesEngineService
-from hub.security import NotFoundError, RuleDeniedError, SecurityService, ValidationHubError
+from hub.security import HubError, NotFoundError, RuleDeniedError, SecurityService, ValidationHubError
 
 TranscriberFn = Callable[[str], str]
 
@@ -47,6 +48,8 @@ class TelegramTransport(Protocol):
         callback_query_id: str,
         text: str = "",
     ) -> dict[str, Any]: ...
+
+    def download_file(self, *, file_id: str) -> tuple[bytes, str]: ...
 
 
 class BotApiTelegramTransport:
@@ -124,6 +127,24 @@ class BotApiTelegramTransport:
         res = self._post("answerCallbackQuery", payload)
         return {"ok": bool(res)}
 
+    def download_file(self, *, file_id: str) -> tuple[bytes, str]:
+        token = self.settings.tg_bot_token.get_secret_value() if self.settings.tg_bot_token else ""
+        if not token:
+            raise RuntimeError("TG_BOT_TOKEN is not configured.")
+        info = dict(self._post("getFile", {"file_id": file_id}) or {})
+        file_path = str(info.get("file_path") or "").strip()
+        if not file_path:
+            raise RuntimeError(f"Telegram getFile returned no file_path for {file_id}")
+        download_url = f"https://api.telegram.org/file/bot{token}/{file_path.lstrip('/')}"
+        if self._client is not None:
+            resp = self._client.get(download_url, timeout=30.0)
+        else:
+            with httpx.Client(timeout=30.0) as client:
+                resp = client.get(download_url)
+        resp.raise_for_status()
+        filename = Path(file_path).name or "voice.ogg"
+        return resp.content, filename
+
 
 class MockTelegramTransport:
     """In-memory mock transport for tests and offline development."""
@@ -133,6 +154,7 @@ class MockTelegramTransport:
         self.channel_posts: list[dict[str, Any]] = []
         self.pending_updates: list[dict[str, Any]] = []
         self.answered_callbacks: list[dict[str, Any]] = []
+        self.mock_files: dict[str, tuple[bytes, str]] = {}
         self._seq = 1000
 
     def send_message(
@@ -184,6 +206,43 @@ class MockTelegramTransport:
         record = {"callback_query_id": callback_query_id, "text": text}
         self.answered_callbacks.append(record)
         return {"ok": True}
+
+    def download_file(self, *, file_id: str) -> tuple[bytes, str]:
+        if file_id in self.mock_files:
+            return self.mock_files[file_id]
+        return b"OggS-mock-audio", f"{file_id}.ogg"
+
+
+class WhisperTranscriber:
+    """HTTP client for faster-whisper-server (/v1/audio/transcriptions)."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        transport: TelegramTransport,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        self.settings = settings
+        self.transport = transport
+        self._http_client = http_client
+
+    def __call__(self, file_id: str) -> str:
+        audio_bytes, filename = self.transport.download_file(file_id=file_id)
+        url = f"{self.settings.whisper_base_url.rstrip('/')}/v1/audio/transcriptions"
+        files = {"file": (filename, audio_bytes, "audio/ogg")}
+        data = {"model": self.settings.whisper_model}
+        timeout = self.settings.whisper_timeout_seconds
+
+        if self._http_client is not None:
+            resp = self._http_client.post(url, files=files, data=data, timeout=timeout)
+        else:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.post(url, files=files, data=data)
+        resp.raise_for_status()
+        content_type = resp.headers.get("content-type", "").lower()
+        if "application/json" in content_type:
+            return str(resp.json().get("text") or "").strip()
+        return resp.text.strip()
 
 
 def _extract_tags(text: str) -> list[str]:
@@ -256,6 +315,14 @@ class TelegramGatewayService:
         token = self.settings.tg_bot_token.get_secret_value().strip() if self.settings.tg_bot_token else ""
         return bool(self.settings.tg_polling_enabled and not self.settings.tg_mock_mode and token)
 
+    def _safe_answer_callback(self, callback_query_id: str | None, text: str) -> None:
+        if not callback_query_id:
+            return
+        try:
+            self.transport.answer_callback_query(callback_query_id=callback_query_id, text=text)
+        except Exception:
+            pass
+
     def poll_once(
         self,
         offset: int | None = None,
@@ -275,20 +342,26 @@ class TelegramGatewayService:
                 candidate = int(update_id) + 1
                 next_offset = candidate if next_offset is None else max(next_offset, candidate)
 
-            res = self.ingest_update(update, actor=actor)
-            results.append(res)
-
-            cb = update.get("callback_query")
-            if isinstance(cb, dict) and cb.get("id") and not res.get("ignored"):
-                action = str(res.get("action") or "ok")
-                ack_text = "Одобрено" if action == "approved" else ("Отклонено" if action == "rejected" else "Готово")
-                try:
-                    self.transport.answer_callback_query(
-                        callback_query_id=str(cb["id"]),
-                        text=ack_text,
-                    )
-                except Exception:
-                    pass
+            try:
+                res = self.ingest_update(update, actor=actor)
+                results.append(res)
+            except Exception as exc:
+                # Never let a single failed/expired callback stall offset advancement
+                self.security.record_audit(
+                    actor=actor,
+                    tool="tg_poll_update",
+                    access_level="write",
+                    target=f"update:{update_id}",
+                    result=f"error:{type(exc).__name__}",
+                )
+                results.append(
+                    {
+                        "ignored": False,
+                        "update_id": update_id,
+                        "error": type(exc).__name__,
+                        "detail": str(exc) if isinstance(exc, HubError) else "Failed to process update",
+                    }
+                )
 
         return next_offset, results
 
@@ -298,9 +371,10 @@ class TelegramGatewayService:
         if "channel_post" in update and isinstance(update["channel_post"], dict):
             return self._ingest_channel_post(update["channel_post"], actor=actor)
 
-        # 2. Inline callback approval/rejection strictly from OWNER_TELEGRAM_ID
+        # 2. Inline callback approval/rejection/task_ack strictly from OWNER_TELEGRAM_ID
         if "callback_query" in update and isinstance(update["callback_query"], dict):
             cb = update["callback_query"]
+            cb_id = str(cb.get("id") or "").strip() or None
             sender_id = (cb.get("from") or {}).get("id")
             if not self._is_owner(sender_id):
                 self.security.record_audit(
@@ -315,16 +389,43 @@ class TelegramGatewayService:
             data = str(cb.get("data") or "").strip()
             if data.startswith("approve:"):
                 apr_id = data.removeprefix("approve:").strip()
-                confirmed = self.security.confirm_approval(
-                    apr_id, actor=f"tg_owner:{sender_id}"
-                )
+                try:
+                    confirmed = self.security.confirm_approval(
+                        apr_id, actor=f"tg_owner:{sender_id}"
+                    )
+                except HubError as exc:
+                    self._safe_answer_callback(cb_id, exc.detail)
+                    raise
+                self._safe_answer_callback(cb_id, "Одобрено")
                 return {"ignored": False, "action": "approved", "approval": confirmed}
             if data.startswith("reject:"):
                 apr_id = data.removeprefix("reject:").strip()
-                rejected = self.security.reject_approval(
-                    apr_id, actor=f"tg_owner:{sender_id}"
-                )
+                try:
+                    rejected = self.security.reject_approval(
+                        apr_id, actor=f"tg_owner:{sender_id}"
+                    )
+                except HubError as exc:
+                    self._safe_answer_callback(cb_id, exc.detail)
+                    raise
+                self._safe_answer_callback(cb_id, "Отклонено")
                 return {"ignored": False, "action": "rejected", "approval": rejected}
+            if data.startswith("task_ack:"):
+                raw_req_id = data.removeprefix("task_ack:").strip()
+                if not raw_req_id.isdigit():
+                    self._safe_answer_callback(cb_id, "Некорректный ID задачи")
+                    raise ValidationHubError(f"Invalid task_ack request id: '{raw_req_id}'")
+                req_id = int(raw_req_id)
+                self.security.record_audit(
+                    actor=f"tg_owner:{sender_id}",
+                    tool="tg_task_ack",
+                    access_level="write",
+                    target=f"dispatch:{req_id}",
+                    result="ok:acknowledged",
+                )
+                self._safe_answer_callback(cb_id, f"Задача #{req_id} принята в работу")
+                return {"ignored": False, "action": "task_ack", "request_id": req_id}
+
+            self._safe_answer_callback(cb_id, "Неизвестное действие")
             return {"ignored": True, "reason": "unknown_callback"}
 
         # 3. Direct message to bot — strictly from OWNER_TELEGRAM_ID
@@ -817,7 +918,8 @@ class TelegramGatewayService:
                 f"Channel post {draft_id} is not a draft (status={row['status']})."
             )
 
-        self.security.consume_approval(
+        target_channel = self.settings.tg_channel_id or f"@{self.settings.tg_channel_username.lstrip('@')}"
+        with self.security.approval_transaction(
             approval_id,
             expected_action="tg_channel_publish",
             payload={
@@ -827,10 +929,9 @@ class TelegramGatewayService:
             },
             actor=actor,
             target=f"@{self.settings.tg_channel_username}:draft:{draft_id}",
-        )
+        ):
+            res = self.transport.send_channel_post(channel=target_channel, text=row["text"])
 
-        target_channel = self.settings.tg_channel_id or f"@{self.settings.tg_channel_username.lstrip('@')}"
-        res = self.transport.send_channel_post(channel=target_channel, text=row["text"])
         ext_post_id = str(res.get("message_id") or f"pub:{draft_id}")
         now_iso = self.db.now_iso()
 

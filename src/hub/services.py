@@ -13,7 +13,14 @@ from hub.modules.dev_pulse import DevPulseService
 from hub.modules.ledger import LedgerService
 from hub.modules.mail_bridge import MailBridgeService, MailFetcher
 from hub.modules.rules_engine import RulesEngineService
-from hub.modules.tg_gateway import TelegramGatewayService, TelegramTransport, TranscriberFn
+from hub.modules.tg_gateway import (
+    BotApiTelegramTransport,
+    MockTelegramTransport,
+    TelegramGatewayService,
+    TelegramTransport,
+    TranscriberFn,
+    WhisperTranscriber,
+)
 from hub.security import SecurityService
 
 
@@ -36,6 +43,7 @@ def build_services(
     mail_fetcher: MailFetcher | None = None,
     tg_transport: TelegramTransport | None = None,
     tg_transcriber: TranscriberFn | None = None,
+    whisper_http_client: httpx.Client | None = None,
     pulse_http_client: httpx.Client | None = None,
     dispatch_http_client: httpx.Client | None = None,
     migrate: bool = True,
@@ -49,13 +57,30 @@ def build_services(
     rules = RulesEngineService(cfg, db, security)
     ledger = LedgerService(cfg, db, security, rules)
     mail = MailBridgeService(cfg, db, security, rules, fetcher=mail_fetcher)
+
+    resolved_transport: TelegramTransport
+    if tg_transport is not None:
+        resolved_transport = tg_transport
+    elif cfg.tg_mock_mode or not cfg.tg_bot_token:
+        resolved_transport = MockTelegramTransport()
+    else:
+        resolved_transport = BotApiTelegramTransport(cfg)
+
+    resolved_transcriber = tg_transcriber
+    if resolved_transcriber is None and cfg.whisper_enabled:
+        resolved_transcriber = WhisperTranscriber(
+            cfg,
+            resolved_transport,
+            http_client=whisper_http_client,
+        )
+
     tg = TelegramGatewayService(
         cfg,
         db,
         security,
         rules,
-        transport=tg_transport,
-        transcriber=tg_transcriber,
+        transport=resolved_transport,
+        transcriber=resolved_transcriber,
     )
     pulse = DevPulseService(cfg, db, security, http_client=pulse_http_client)
     dispatch = AntigravityDispatchService(

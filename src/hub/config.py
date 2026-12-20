@@ -115,6 +115,12 @@ class Settings(BaseSettings):
     tg_polling_timeout_seconds: int = Field(default=25, ge=1, le=50)
     tg_mock_mode: bool = Field(default=False)
 
+    # Whisper Voice Transcription (optional Stage 3 faster-whisper-server)
+    whisper_enabled: bool = Field(default=False)
+    whisper_base_url: str = Field(default="http://whisper:8000")
+    whisper_model: str = Field(default="Systran/faster-whisper-small")
+    whisper_timeout_seconds: float = Field(default=60.0, gt=1.0, le=300.0)
+
     # Dev Pulse (read-only)
     pulse_github_user: str = Field(default="")
     pulse_modrinth_user: str = Field(default="")
@@ -173,6 +179,15 @@ class Settings(BaseSettings):
                 f"Mail account(s) [{blocked}] are in MAIL_BLOCKLIST and cannot be enabled in MAIL_ALLOWLIST."
             )
         return self
+
+    @field_validator("whisper_base_url")
+    @classmethod
+    def _validate_whisper_base_url(cls, value: str) -> str:
+        cleaned = value.strip().rstrip("/")
+        parsed = urlparse(cleaned)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("WHISPER_BASE_URL must be a valid http(s) URL")
+        return cleaned
 
     @field_validator("local_bridge_url")
     @classmethod
