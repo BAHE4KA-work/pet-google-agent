@@ -52,33 +52,29 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
      ```
   3. Не добавляйте реальные адреса и пароли в репозиторий — `.env` находится в `.gitignore`, а пересечение `MAIL_ALLOWLIST` и `MAIL_BLOCKLIST` блокируется при старте.
 
-### 2. Запуск через Docker Compose
+### 2. Запуск через Docker Compose (основной способ)
 
 ```bash
+# Базовый запуск на 127.0.0.1:8787
 docker compose up -d --build
+
+# С локальной транскрипцией голосовых (faster-whisper)
+docker compose --profile whisper up -d --build
+
 curl http://127.0.0.1:8787/health
 ```
 
-Порт проброшен строго на `127.0.0.1:8787`, база хранится в `./data/hub.db` (SQLite WAL).
+Контейнер работает в hardened-режиме (`read_only`, `cap_drop: ALL`, non-root `hub`), порт проброшен строго на `127.0.0.1:8787`, база хранится в `./data/hub.db` (SQLite WAL). Подробный чек-лист запуска и онлайн-бэкапов — в [docs/RUNBOOK.md](docs/RUNBOOK.md).
 
-### 3. Локальный запуск (Python 3.12 + uv)
+### 3. Подключение MCP-клиента
 
-```bash
-uv venv --python 3.12
-uv pip install -e ".[dev]"
-uv run uvicorn hub.main:create_app --factory --host 127.0.0.1 --port 8787
-```
+- **Streamable HTTP** (встроен в Docker-контейнер): `http://127.0.0.1:8787/mcp` с заголовком `Authorization: Bearer <HUB_API_KEY>`.
+- **Stdio** (опционально для локальных dev-утилит без Docker): `uv run hub-mcp`.
 
-### 4. Подключение MCP-клиента
-
-- **Streamable HTTP** (встроен в FastAPI): `http://127.0.0.1:8787/mcp` с заголовком `Authorization: Bearer <HUB_API_KEY>`.
-- **Stdio** (локальный запуск для Antigravity / Claude Desktop / Gemini CLI):
-  ```bash
-  uv run hub-mcp
-  ```
-
-### 5. Тесты
+### 4. Тесты (dev)
 
 ```bash
+uv sync --frozen --extra dev
+uv run ruff check src tests scripts
 uv run pytest -v
 ```

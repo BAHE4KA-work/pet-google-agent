@@ -24,6 +24,7 @@ services:
       HUB_PORT: "${HUB_PORT:-8787}"
       HUB_DB_PATH: "/app/data/hub.db"
       DISPATCH_SPECS_DIR: "/app/docs/specs"
+      TG_POLLING_ENABLED: "${TG_POLLING_ENABLED:-true}"
     ports:
       - "127.0.0.1:${HUB_PORT:-8787}:${HUB_PORT:-8787}"
     volumes:
