@@ -52,6 +52,7 @@ def test_stage_tool_request_is_local_draft_only_with_zero_external_io(
 def test_dispatch_requires_confirmed_one_time_approval_and_writes_spec(
     client: TestClient,
     auth_headers: dict[str, str],
+    owner_headers: dict[str, str],
     services: HubServices,
 ) -> None:
     staged = client.post(
@@ -86,11 +87,19 @@ def test_dispatch_requires_confirmed_one_time_approval_and_writes_spec(
     cur = client.get(f"/dispatch/requests/{req_id}", headers=auth_headers).json()
     assert cur["status"] == "draft"
 
-    # 3. Owner confirms approval -> request status becomes approved
-    conf = client.post(f"/approvals/{token}/confirm", headers=auth_headers)
+    # 3. Owner confirms approval with dedicated OWNER_CONFIRM_TOKEN -> status becomes approved
+    conf = client.post(f"/approvals/{token}/confirm", headers=owner_headers)
     assert conf.status_code == 200
     approved = client.get(f"/dispatch/requests/{req_id}", headers=auth_headers).json()
     assert approved["status"] == "approved"
+
+    # 3b. Attempting to swap channel after approval MUST fail (channel is hashed in approval payload)
+    r_swap = client.post(
+        f"/dispatch/requests/{req_id}/send",
+        json={"approval_token": token, "channel": "local_bridge"},
+        headers=auth_headers,
+    )
+    assert r_swap.status_code == 403
 
     # 4. Dispatch succeeds ONCE -> writes docs/specs/<slug>.md
     sent = client.post(
@@ -165,6 +174,7 @@ def test_dispatch_draft_review_card_and_configured_repo(
 def test_dispatch_telegram_prompt_and_mock_adapters(
     client: TestClient,
     auth_headers: dict[str, str],
+    owner_headers: dict[str, str],
     tg_transport: MockTelegramTransport,
 ) -> None:
     staged = client.post(
@@ -179,7 +189,7 @@ def test_dispatch_telegram_prompt_and_mock_adapters(
         },
         headers=auth_headers,
     ).json()
-    client.post(f"/approvals/{staged['approval_token']}/confirm", headers=auth_headers)
+    assert client.post(f"/approvals/{staged['approval_token']}/confirm", headers=owner_headers).status_code == 200
     res = client.post(
         f"/dispatch/requests/{staged['id']}/send",
         json={"approval_token": staged["approval_token"], "channel": "telegram_prompt"},

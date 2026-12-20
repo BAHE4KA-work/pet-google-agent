@@ -110,6 +110,7 @@ def test_ledger_overdue_and_next_7d_counts(
 def test_ledger_soft_delete_requires_confirmed_one_time_token(
     client: TestClient,
     auth_headers: dict[str, str],
+    owner_headers: dict[str, str],
 ) -> None:
     created = client.post(
         "/ledger/items",
@@ -143,7 +144,7 @@ def test_ledger_soft_delete_requires_confirmed_one_time_token(
     assert r_pending.status_code == 403
 
     # Confirm by owner -> soft-delete succeeds ONCE
-    assert client.post(f"/approvals/{token}/confirm", headers=auth_headers).status_code == 200
+    assert client.post(f"/approvals/{token}/confirm", headers=owner_headers).status_code == 200
     r_ok = client.patch(
         f"/ledger/items/{item_id}",
         json={"status": "deleted", "confirm_token": token},

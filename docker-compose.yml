@@ -6,8 +6,7 @@ services:
     container_name: assistant-hub
     restart: unless-stopped
     env_file:
-      - path: .env
-        required: false
+      - .env
     environment:
       # Bind inside container so Docker port mapping works while exposing ONLY localhost on host.
       HUB_HOST: "0.0.0.0"

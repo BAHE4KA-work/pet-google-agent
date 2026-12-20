@@ -92,6 +92,7 @@ def test_mcp_tools_list_exposes_modules_and_hides_owner_confirm(
 def test_mcp_end_to_end_mail_to_ledger_and_gated_dispatch(
     client: TestClient,
     auth_headers: dict[str, str],
+    owner_headers: dict[str, str],
 ) -> None:
     # 1. MCP syncs mock mail and reads university signal
     sync_res = _extract_tool_json(
@@ -190,8 +191,8 @@ def test_mcp_end_to_end_mail_to_ledger_and_gated_dispatch(
     )
     assert denied_dispatch["result"].get("isError") is True
 
-    # 5. Owner confirms via REST -> MCP dispatch now succeeds ONCE
-    assert client.post(f"/approvals/{token}/confirm", headers=auth_headers).status_code == 200
+    # 5. Owner confirms via REST using OWNER_CONFIRM_TOKEN -> MCP dispatch now succeeds ONCE
+    assert client.post(f"/approvals/{token}/confirm", headers=owner_headers).status_code == 200
     ok_dispatch = _extract_tool_json(
         _mcp_rpc(
             client,

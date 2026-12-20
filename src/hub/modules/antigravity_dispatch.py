@@ -103,6 +103,7 @@ class AntigravityDispatchService:
         """Collect configured secret values to guarantee zero secret leakage in dispatched payloads."""
         candidates = [
             self.settings.hub_api_key,
+            self.settings.owner_confirm_token,
             self.settings.tg_bot_token,
             self.settings.tg_webhook_secret,
             self.settings.pulse_github_token,
@@ -227,6 +228,7 @@ class AntigravityDispatchService:
             payload={
                 "slug": slug,
                 "branch_name": branch_name,
+                "channel": selected_channel,
                 "spec_hash": _spec_hash(spec_json),
             },
             actor=actor,
@@ -480,13 +482,14 @@ class AntigravityDispatchService:
                 f"Invalid dispatch channel '{selected_channel}'. Allowed: {sorted(VALID_DISPATCH_CHANNELS)}"
             )
 
-        # Enforce confirmed, non-expired, one-time approval bound to this exact spec
+        # Enforce confirmed, non-expired, one-time approval bound to this exact spec & channel
         self.security.consume_approval(
             approval_token,
             expected_action="dispatch_tool_request",
             payload={
                 "slug": row["slug"],
                 "branch_name": branch_name,
+                "channel": selected_channel,
                 "spec_hash": _spec_hash(row["spec_json"]),
             },
             actor=actor,

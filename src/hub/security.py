@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import secrets
 from datetime import datetime, timedelta
 from typing import Any
@@ -31,6 +32,11 @@ class HubError(Exception):
 class UnauthorizedError(HubError):
     status_code = 401
     code = "unauthorized"
+
+
+class OwnerTokenRequiredError(HubError):
+    status_code = 403
+    code = "owner_token_required"
 
 
 class MailAccountForbiddenError(HubError):
@@ -68,15 +74,36 @@ def canonical_payload_hash(payload: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+_RE_BEARER = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._\-+/=]{8,}")
+_RE_KV_SECRET = re.compile(
+    r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|authorization)\s*([:=])\s*[^\s,;\"'\}]{4,}"
+)
+_RE_KNOWN_TOKENS = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|hf_[A-Za-z0-9]{10,}|"
+    r"AIza[A-Za-z0-9_\-]{20,}|\d{8,12}:[A-Za-z0-9_\-]{20,})\b"
+)
+_RE_EMAIL = re.compile(r"\b([A-Za-z0-9._%+\-]+)@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b")
+
+
+def _mask_email(match: re.Match[str]) -> str:
+    local, domain = match.group(1), match.group(2)
+    prefix = local[:2] if len(local) > 2 else local[:1]
+    return f"{prefix}***@{domain}"
+
+
 def _sanitize_audit_text(value: str, max_len: int = 240) -> str:
     cleaned = " ".join(str(value).split())
+    cleaned = _RE_BEARER.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _RE_KV_SECRET.sub(r"\1\2[REDACTED]", cleaned)
+    cleaned = _RE_KNOWN_TOKENS.sub("[REDACTED_TOKEN]", cleaned)
+    cleaned = _RE_EMAIL.sub(_mask_email, cleaned)
     if len(cleaned) > max_len:
         return cleaned[: max_len - 3] + "..."
     return cleaned
 
 
 class SecurityService:
-    """Handles Bearer auth, allowlist checks, one-time approvals (10m TTL), and audit_log."""
+    """Handles Bearer auth, owner confirm token, allowlist checks, one-time approvals, and audit_log."""
 
     def __init__(self, settings: Settings, db: Database) -> None:
         self.settings = settings
@@ -130,7 +157,7 @@ class SecurityService:
         tool: str = "http_request",
         target: str = "",
     ) -> str:
-        expected = self.settings.hub_api_key.get_secret_value()
+        expected = self.settings.hub_api_key.get_secret_value().strip()
         if not authorization_header or not authorization_header.startswith("Bearer "):
             self.record_audit(
                 actor="anonymous",
@@ -152,6 +179,67 @@ class SecurityService:
             )
             raise UnauthorizedError("Invalid API key.")
         return "api-client"
+
+    def verify_owner_confirm_token(
+        self,
+        authorization_header: str | None,
+        *,
+        tool: str = "approval_owner_http",
+        target: str = "",
+    ) -> str:
+        """Strictly require dedicated OWNER_CONFIRM_TOKEN (forbids using regular HUB_API_KEY)."""
+        if not authorization_header or not authorization_header.startswith("Bearer "):
+            self.record_audit(
+                actor="anonymous",
+                tool=tool,
+                access_level="gated",
+                target=target,
+                result="deny:missing_owner_bearer",
+            )
+            raise UnauthorizedError("Missing or malformed Authorization: Bearer token.")
+
+        owner_secret = (
+            self.settings.owner_confirm_token.get_secret_value().strip()
+            if self.settings.owner_confirm_token is not None
+            else ""
+        )
+        if not owner_secret:
+            self.record_audit(
+                actor="api-client",
+                tool=tool,
+                access_level="gated",
+                target=target,
+                result="deny:owner_http_confirm_disabled",
+            )
+            raise OwnerTokenRequiredError(
+                "HTTP approval confirmation is disabled (OWNER_CONFIRM_TOKEN not configured); "
+                "confirm via Telegram owner callback."
+            )
+
+        provided = authorization_header.removeprefix("Bearer ").strip()
+        api_key = self.settings.hub_api_key.get_secret_value().strip()
+        if api_key and hmac.compare_digest(provided, api_key):
+            self.record_audit(
+                actor="api-client",
+                tool=tool,
+                access_level="gated",
+                target=target,
+                result="deny:hub_api_key_forbidden_for_owner_confirm",
+            )
+            raise OwnerTokenRequiredError(
+                "Regular HUB_API_KEY cannot confirm or reject approvals; OWNER_CONFIRM_TOKEN required."
+            )
+
+        if not hmac.compare_digest(provided, owner_secret):
+            self.record_audit(
+                actor="anonymous",
+                tool=tool,
+                access_level="gated",
+                target=target,
+                result="deny:invalid_owner_confirm_token",
+            )
+            raise UnauthorizedError("Invalid OWNER_CONFIRM_TOKEN.")
+        return "owner-http"
 
     def validate_mail_account(
         self,
@@ -238,6 +326,10 @@ class SecurityService:
         now = datetime.now(self.settings.tz)
         now_iso = now.isoformat(timespec="seconds")
 
+        error_reason: str | None = None
+        error_exc: HubError | None = None
+        updated: dict[str, Any] | None = None
+
         with self.db.transaction() as conn:
             row = conn.execute(
                 """
@@ -248,65 +340,67 @@ class SecurityService:
                 (approval_id,),
             ).fetchone()
             if row is None:
-                raise NotFoundError(f"Approval '{approval_id}' not found.")
+                error_exc = NotFoundError(f"Approval '{approval_id}' not found.")
+            else:
+                expires_at = datetime.fromisoformat(row["expires_at"])
+                if now >= expires_at:
+                    conn.execute(
+                        """
+                        UPDATE approvals
+                        SET status = 'expired'
+                        WHERE id = ? AND status IN ('pending', 'confirmed')
+                        """,
+                        (approval_id,),
+                    )
+                    error_reason = "deny:expired"
+                    error_exc = ApprovalRequiredError(f"Approval '{approval_id}' has expired.")
+                elif row["status"] != "pending":
+                    error_reason = f"deny:invalid_status:{row['status']}"
+                    error_exc = ConflictError(
+                        f"Approval '{approval_id}' cannot be confirmed (status={row['status']})."
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE approvals
+                        SET status = 'confirmed', confirmed_at = ?
+                        WHERE id = ? AND status = 'pending'
+                        """,
+                        (now_iso, approval_id),
+                    )
+                    # If this approval belongs to a staged Antigravity tool_request, mark it approved too.
+                    if row["action"] == "dispatch_tool_request":
+                        conn.execute(
+                            """
+                            UPDATE tool_requests
+                            SET status = 'approved', updated_at = ?
+                            WHERE approval_token = ? AND status = 'draft'
+                            """,
+                            (now_iso, approval_id),
+                        )
+                    updated = dict(
+                        conn.execute(
+                            """
+                            SELECT id, action, payload_hash, status, expires_at, confirmed_at, created_at
+                            FROM approvals
+                            WHERE id = ?
+                            """,
+                            (approval_id,),
+                        ).fetchone()
+                    )
 
-            expires_at = datetime.fromisoformat(row["expires_at"])
-            if now >= expires_at:
-                conn.execute(
-                    "UPDATE approvals SET status = 'expired' WHERE id = ? AND status = 'pending'",
-                    (approval_id,),
-                )
-                self.record_audit(
-                    actor=actor,
-                    tool="approval_confirm",
-                    access_level="gated",
-                    target=approval_id,
-                    result="deny:expired",
-                )
-                raise ApprovalRequiredError(f"Approval '{approval_id}' has expired.")
-
-            if row["status"] != "pending":
-                self.record_audit(
-                    actor=actor,
-                    tool="approval_confirm",
-                    access_level="gated",
-                    target=approval_id,
-                    result=f"deny:invalid_status:{row['status']}",
-                )
-                raise ConflictError(
-                    f"Approval '{approval_id}' cannot be confirmed (status={row['status']})."
-                )
-
-            conn.execute(
-                """
-                UPDATE approvals
-                SET status = 'confirmed', confirmed_at = ?
-                WHERE id = ? AND status = 'pending'
-                """,
-                (now_iso, approval_id),
+        # Transaction is committed (no nested BEGIN IMMEDIATE deadlock; expired status persisted)
+        if error_reason is not None:
+            self.record_audit(
+                actor=actor,
+                tool="approval_confirm",
+                access_level="gated",
+                target=approval_id,
+                result=error_reason,
             )
-
-            # If this approval belongs to a staged Antigravity tool_request, mark it approved too.
-            if row["action"] == "dispatch_tool_request":
-                conn.execute(
-                    """
-                    UPDATE tool_requests
-                    SET status = 'approved', updated_at = ?
-                    WHERE approval_token = ? AND status = 'draft'
-                    """,
-                    (now_iso, approval_id),
-                )
-
-            updated = dict(
-                conn.execute(
-                    """
-                    SELECT id, action, payload_hash, status, expires_at, confirmed_at, created_at
-                    FROM approvals
-                    WHERE id = ?
-                    """,
-                    (approval_id,),
-                ).fetchone()
-            )
+        if error_exc is not None:
+            raise error_exc
+        assert updated is not None
 
         self.record_audit(
             actor=actor,
@@ -318,41 +412,72 @@ class SecurityService:
         return updated
 
     def reject_approval(self, approval_id: str, *, actor: str = "owner") -> dict[str, Any]:
-        now_iso = self.db.now_iso()
+        now = datetime.now(self.settings.tz)
+        now_iso = now.isoformat(timespec="seconds")
+
+        error_reason: str | None = None
+        error_exc: HubError | None = None
+        updated: dict[str, Any] | None = None
+
         with self.db.transaction() as conn:
             row = conn.execute(
-                "SELECT id, action, status FROM approvals WHERE id = ?",
+                "SELECT id, action, status, expires_at FROM approvals WHERE id = ?",
                 (approval_id,),
             ).fetchone()
             if row is None:
-                raise NotFoundError(f"Approval '{approval_id}' not found.")
-            if row["status"] not in {"pending", "confirmed"}:
-                raise ConflictError(
-                    f"Approval '{approval_id}' cannot be rejected (status={row['status']})."
-                )
-            conn.execute(
-                "UPDATE approvals SET status = 'rejected' WHERE id = ?",
-                (approval_id,),
-            )
-            if row["action"] == "dispatch_tool_request":
+                error_exc = NotFoundError(f"Approval '{approval_id}' not found.")
+            elif now >= datetime.fromisoformat(row["expires_at"]):
                 conn.execute(
                     """
-                    UPDATE tool_requests
-                    SET status = 'rejected', updated_at = ?
-                    WHERE approval_token = ? AND status IN ('draft', 'approved')
-                    """,
-                    (now_iso, approval_id),
-                )
-            updated = dict(
-                conn.execute(
-                    """
-                    SELECT id, action, payload_hash, status, expires_at, confirmed_at, created_at
-                    FROM approvals
-                    WHERE id = ?
+                    UPDATE approvals
+                    SET status = 'expired'
+                    WHERE id = ? AND status IN ('pending', 'confirmed')
                     """,
                     (approval_id,),
-                ).fetchone()
+                )
+                error_reason = "deny:expired"
+                error_exc = ApprovalRequiredError(f"Approval '{approval_id}' has expired.")
+            elif row["status"] not in {"pending", "confirmed"}:
+                error_reason = f"deny:invalid_status:{row['status']}"
+                error_exc = ConflictError(
+                    f"Approval '{approval_id}' cannot be rejected (status={row['status']})."
+                )
+            else:
+                conn.execute(
+                    "UPDATE approvals SET status = 'rejected' WHERE id = ?",
+                    (approval_id,),
+                )
+                if row["action"] == "dispatch_tool_request":
+                    conn.execute(
+                        """
+                        UPDATE tool_requests
+                        SET status = 'rejected', updated_at = ?
+                        WHERE approval_token = ? AND status IN ('draft', 'approved')
+                        """,
+                        (now_iso, approval_id),
+                    )
+                updated = dict(
+                    conn.execute(
+                        """
+                        SELECT id, action, payload_hash, status, expires_at, confirmed_at, created_at
+                        FROM approvals
+                        WHERE id = ?
+                        """,
+                        (approval_id,),
+                    ).fetchone()
+                )
+
+        if error_reason is not None:
+            self.record_audit(
+                actor=actor,
+                tool="approval_reject",
+                access_level="gated",
+                target=approval_id,
+                result=error_reason,
             )
+        if error_exc is not None:
+            raise error_exc
+        assert updated is not None
 
         self.record_audit(
             actor=actor,
@@ -389,6 +514,10 @@ class SecurityService:
         expected_hash = canonical_payload_hash(payload)
         now = datetime.now(self.settings.tz)
 
+        consumed: dict[str, Any] | None = None
+        reason = ""
+        msg = ""
+
         with self.db.transaction() as conn:
             row = conn.execute(
                 """
@@ -405,7 +534,7 @@ class SecurityService:
             elif row["action"] != expected_action:
                 reason = "action_mismatch"
                 msg = f"Approval token is for '{row['action']}', not '{expected_action}'."
-            elif row["payload_hash"] != expected_hash:
+            elif not hmac.compare_digest(str(row["payload_hash"]), expected_hash):
                 reason = "payload_mismatch"
                 msg = "Approval token payload does not match the requested operation."
             elif datetime.fromisoformat(row["expires_at"]) <= now:
@@ -436,8 +565,6 @@ class SecurityService:
                 else:
                     consumed = dict(row)
                     consumed["status"] = "consumed"
-                    reason = ""
-                    msg = ""
 
         if reason:
             self.record_audit(
@@ -449,6 +576,7 @@ class SecurityService:
             )
             raise ApprovalRequiredError(msg)
 
+        assert consumed is not None
         self.record_audit(
             actor=actor,
             tool=expected_action,

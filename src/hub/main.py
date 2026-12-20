@@ -12,7 +12,7 @@ import uvicorn
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.datastructures import Headers
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -20,7 +20,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from hub import __version__
 from hub.config import Settings
 from hub.mcp_server import create_mcp_server
-from hub.security import HubError, SecurityService, UnauthorizedError
+from hub.security import HubError, SecurityService, UnauthorizedError, ValidationHubError
 from hub.services import HubServices, build_services
 
 logger = logging.getLogger("assistant_hub")
@@ -60,11 +60,21 @@ class LedgerPatchBody(BaseModel):
 
 
 class TgNotifyBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     text: str
     urgent: bool = False
     idempotency_key: str | None = None
     reply_markup: dict[str, Any] | None = None
-    now_iso: str | None = None
+
+
+class TelegramWebhookUpdate(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    update_id: int | None = None
+    message: dict[str, Any] | None = None
+    channel_post: dict[str, Any] | None = None
+    callback_query: dict[str, Any] | None = None
 
 
 class TgChannelDraftBody(BaseModel):
@@ -265,6 +275,16 @@ def create_app(
             target=request.url.path,
         )
 
+    def require_owner_auth(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> str:
+        return svc.security.verify_owner_confirm_token(
+            authorization,
+            tool=f"{request.method} {request.url.path}",
+            target=request.url.path,
+        )
+
     # === Health & Audit ===
 
     @app.get("/health")
@@ -311,16 +331,16 @@ def create_app(
     @app.post("/approvals/{approval_id}/confirm")
     def confirm_approval(
         approval_id: str,
-        actor: str = Depends(require_auth),
+        actor: str = Depends(require_owner_auth),
     ) -> dict[str, Any]:
-        return svc.security.confirm_approval(approval_id, actor=f"owner:{actor}")
+        return svc.security.confirm_approval(approval_id, actor=actor)
 
     @app.post("/approvals/{approval_id}/reject")
     def reject_approval(
         approval_id: str,
-        actor: str = Depends(require_auth),
+        actor: str = Depends(require_owner_auth),
     ) -> dict[str, Any]:
-        return svc.security.reject_approval(approval_id, actor=f"owner:{actor}")
+        return svc.security.reject_approval(approval_id, actor=actor)
 
     # === Module 1: Mail Bridge (strictly read-only) ===
 
@@ -421,16 +441,19 @@ def create_app(
             if svc.settings.tg_webhook_secret
             else ""
         )
-        if webhook_secret and x_telegram_bot_api_secret_token:
-            if not hmac.compare_digest(x_telegram_bot_api_secret_token, webhook_secret):
+        if webhook_secret:
+            # Strict mode: NEVER fall back to Bearer HUB_API_KEY when TG_WEBHOOK_SECRET is configured
+            if not x_telegram_bot_api_secret_token or not hmac.compare_digest(
+                x_telegram_bot_api_secret_token, webhook_secret
+            ):
                 svc.security.record_audit(
                     actor="tg_webhook",
                     tool="POST /tg/webhook",
                     access_level="auth",
                     target="/tg/webhook",
-                    result="deny:invalid_webhook_secret",
+                    result="deny:invalid_or_missing_webhook_secret",
                 )
-                raise UnauthorizedError("Invalid Telegram webhook secret.")
+                raise UnauthorizedError("Missing or invalid X-Telegram-Bot-Api-Secret-Token.")
             actor = "tg_webhook"
         else:
             actor = svc.security.verify_bearer_token(
@@ -438,8 +461,19 @@ def create_app(
                 tool="POST /tg/webhook",
                 target="/tg/webhook",
             )
-        update = await request.json()
-        return svc.tg.ingest_update(update, actor=actor)
+
+        try:
+            raw_body = await request.json()
+        except Exception as exc:
+            raise ValidationHubError("Malformed JSON payload for Telegram webhook.") from exc
+        if not isinstance(raw_body, dict):
+            raise ValidationHubError("Telegram webhook payload must be a JSON object.")
+        try:
+            validated = TelegramWebhookUpdate.model_validate(raw_body)
+        except ValidationError as exc:
+            raise ValidationHubError(f"Invalid Telegram webhook update: {exc.errors()[0]['msg']}") from exc
+
+        return svc.tg.ingest_update(validated.model_dump(exclude_none=True), actor=actor)
 
     @app.get("/tg/inbox")
     def tg_list_inbox(
@@ -473,7 +507,6 @@ def create_app(
             urgent=body.urgent,
             idempotency_key=body.idempotency_key,
             reply_markup=body.reply_markup,
-            now_iso=body.now_iso,
             actor=actor,
         )
 

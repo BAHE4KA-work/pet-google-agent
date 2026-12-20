@@ -9,9 +9,62 @@ from hub.services import HubServices
 from tests.conftest import TEST_OWNER_TG_ID
 
 
+def test_tg_webhook_requires_secret_header_without_bearer_fallback_and_validates_json(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    webhook_headers: dict[str, str],
+) -> None:
+    update = {"update_id": 1, "message": {"message_id": 1, "from": {"id": 999}, "chat": {"id": 999}, "text": "hi"}}
+
+    # When TG_WEBHOOK_SECRET is set, Bearer HUB_API_KEY MUST NOT bypass secret header
+    r_fallback = client.post("/tg/webhook", json=update, headers=auth_headers)
+    assert r_fallback.status_code == 401
+
+    # Wrong webhook secret -> 401
+    r_wrong = client.post(
+        "/tg/webhook",
+        json=update,
+        headers={"X-Telegram-Bot-Api-Secret-Token": "wrong-secret"},
+    )
+    assert r_wrong.status_code == 401
+
+    # Broken JSON -> 422 (NOT 500)
+    r_bad_json = client.post(
+        "/tg/webhook",
+        content=b"{broken json",
+        headers={**webhook_headers, "Content-Type": "application/json"},
+    )
+    assert r_bad_json.status_code == 422
+
+    # Invalid update schema -> 422 (NOT 500)
+    r_bad_schema = client.post(
+        "/tg/webhook",
+        json={"update_id": "not-an-int", "message": "not-a-dict"},
+        headers=webhook_headers,
+    )
+    assert r_bad_schema.status_code == 422
+
+
+def test_tg_notify_http_rejects_client_supplied_now_iso(
+    client: TestClient,
+    auth_headers: dict[str, str],
+) -> None:
+    resp = client.post(
+        "/tg/notify",
+        json={
+            "text": "Попытка обойти тихие часы",
+            "urgent": False,
+            "now_iso": "2026-12-20T14:00:00+03:00",
+        },
+        headers=auth_headers,
+    )
+    assert resp.status_code == 422
+
+
 def test_foreign_telegram_user_silently_ignored(
     client: TestClient,
     auth_headers: dict[str, str],
+    webhook_headers: dict[str, str],
 ) -> None:
     update = {
         "message": {
@@ -21,7 +74,7 @@ def test_foreign_telegram_user_silently_ignored(
             "text": "чужое сообщение",
         }
     }
-    resp = client.post("/tg/webhook", json=update, headers=auth_headers)
+    resp = client.post("/tg/webhook", json=update, headers=webhook_headers)
     assert resp.status_code == 200
     assert resp.json()["ignored"] is True
 
@@ -70,37 +123,29 @@ def test_owner_text_and_voice_failure_preserves_file_id(
 
 
 def test_tg_push_quiet_hours_queue_flush_and_idempotency(
-    client: TestClient,
-    auth_headers: dict[str, str],
     services: HubServices,
     tg_transport: MockTelegramTransport,
 ) -> None:
-    # Quiet hours (02:30 MSK) -> queued, not sent
-    r1 = client.post(
-        "/tg/notify",
-        json={
-            "text": "Утренний дайджест",
-            "urgent": False,
-            "idempotency_key": "digest-2026-12-20",
-            "now_iso": "2026-12-20T02:30:00+03:00",
-        },
-        headers=auth_headers,
-    ).json()
+    # Quiet hours (02:30 MSK) via service DI -> queued, not sent
+    r1 = services.tg.send_push(
+        text="Утренний дайджест",
+        urgent=False,
+        idempotency_key="digest-2026-12-20",
+        now_iso="2026-12-20T02:30:00+03:00",
+        actor="test",
+    )
     assert r1["queued"] is True
     assert r1["sent"] is False
     assert len(tg_transport.sent_messages) == 0
 
     # Duplicate idempotency_key is ignored
-    r_dup = client.post(
-        "/tg/notify",
-        json={
-            "text": "Утренний дайджест",
-            "urgent": True,
-            "idempotency_key": "digest-2026-12-20",
-            "now_iso": "2026-12-20T10:00:00+03:00",
-        },
-        headers=auth_headers,
-    ).json()
+    r_dup = services.tg.send_push(
+        text="Утренний дайджест",
+        urgent=True,
+        idempotency_key="digest-2026-12-20",
+        now_iso="2026-12-20T10:00:00+03:00",
+        actor="test",
+    )
     assert r_dup["duplicate"] is True
     assert len(tg_transport.sent_messages) == 0
 
@@ -114,6 +159,7 @@ def test_tg_push_quiet_hours_queue_flush_and_idempotency(
 def test_tg_channel_publish_strictly_gated_by_one_time_approval(
     client: TestClient,
     auth_headers: dict[str, str],
+    webhook_headers: dict[str, str],
     tg_transport: MockTelegramTransport,
 ) -> None:
     # Mirror a read-only channel post first
@@ -126,7 +172,7 @@ def test_tg_channel_publish_strictly_gated_by_one_time_approval(
                 "text": "Старый пост в канале",
             }
         },
-        headers=auth_headers,
+        headers=webhook_headers,
     )
     feed = client.get("/tg/channel/feed", headers=auth_headers).json()
     assert feed["count"] == 1
@@ -169,7 +215,7 @@ def test_tg_channel_publish_strictly_gated_by_one_time_approval(
                 "data": f"approve:{approval_id}",
             }
         },
-        headers=auth_headers,
+        headers=webhook_headers,
     )
     r_still_pending = client.post(
         "/tg/channel/publish",
@@ -187,7 +233,7 @@ def test_tg_channel_publish_strictly_gated_by_one_time_approval(
                 "data": f"approve:{approval_id}",
             }
         },
-        headers=auth_headers,
+        headers=webhook_headers,
     )
     assert cb_ok.json()["action"] == "approved"
 
