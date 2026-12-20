@@ -482,8 +482,9 @@ class AntigravityDispatchService:
                 f"Invalid dispatch channel '{selected_channel}'. Allowed: {sorted(VALID_DISPATCH_CHANNELS)}"
             )
 
-        # Enforce confirmed, non-expired, one-time approval bound to this exact spec & channel
-        self.security.consume_approval(
+        item = self._row_to_dict(row)
+        # Two-phase approval reservation: external failure rolls back inflight -> confirmed without burning token
+        with self.security.approval_transaction(
             approval_token,
             expected_action="dispatch_tool_request",
             payload={
@@ -494,23 +495,21 @@ class AntigravityDispatchService:
             },
             actor=actor,
             target=f"dispatch:{request_id}:{row['slug']}",
-        )
-
-        item = self._row_to_dict(row)
-        if selected_channel == "github_spec":
-            delivery = self._dispatch_github_spec(item)
-        elif selected_channel == "telegram_prompt":
-            delivery = self._dispatch_telegram_prompt(item)
-        elif selected_channel == "local_bridge":
-            delivery = self._dispatch_local_bridge(item)
-        else:
-            delivery = {
-                "adapter": "mock",
-                "slug": item["slug"],
-                "branch_name": branch_name,
-                "env_isolated": True,
-                "auto_registered_mcp": False,
-            }
+        ):
+            if selected_channel == "github_spec":
+                delivery = self._dispatch_github_spec(item)
+            elif selected_channel == "telegram_prompt":
+                delivery = self._dispatch_telegram_prompt(item)
+            elif selected_channel == "local_bridge":
+                delivery = self._dispatch_local_bridge(item)
+            else:
+                delivery = {
+                    "adapter": "mock",
+                    "slug": item["slug"],
+                    "branch_name": branch_name,
+                    "env_isolated": True,
+                    "auto_registered_mcp": False,
+                }
 
         now_iso = self.db.now_iso()
         with self.db.transaction() as conn:

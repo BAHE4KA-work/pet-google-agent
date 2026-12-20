@@ -7,6 +7,8 @@ import hmac
 import json
 import re
 import secrets
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -585,3 +587,127 @@ class SecurityService:
             result=f"ok:consumed:{token}",
         )
         return consumed
+
+    @contextmanager
+    def approval_transaction(
+        self,
+        approval_id: str | None,
+        *,
+        expected_action: str,
+        payload: dict[str, Any],
+        actor: str,
+        target: str,
+    ) -> Iterator[dict[str, Any]]:
+        """Two-phase approval reservation: confirmed -> inflight -> consumed.
+
+        Prevents both concurrent double-spend and burning the token on transient
+        external delivery errors (rolls back inflight -> confirmed on exception).
+        """
+        if not approval_id or not approval_id.strip():
+            self.record_audit(
+                actor=actor,
+                tool=expected_action,
+                access_level="gated",
+                target=target,
+                result="deny:missing_approval_token",
+            )
+            raise ApprovalRequiredError(
+                f"Action '{expected_action}' requires a confirmed one-time approval_token."
+            )
+
+        token = approval_id.strip()
+        expected_hash = canonical_payload_hash(payload)
+        now = datetime.now(self.settings.tz)
+
+        reserved: dict[str, Any] | None = None
+        reason = ""
+        msg = ""
+
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT id, action, payload_hash, status, expires_at, confirmed_at, created_at
+                FROM approvals
+                WHERE id = ?
+                """,
+                (token,),
+            ).fetchone()
+
+            if row is None:
+                reason = "unknown_approval_token"
+                msg = f"Approval token '{token}' does not exist."
+            elif row["action"] != expected_action:
+                reason = "action_mismatch"
+                msg = f"Approval token is for '{row['action']}', not '{expected_action}'."
+            elif not hmac.compare_digest(str(row["payload_hash"]), expected_hash):
+                reason = "payload_mismatch"
+                msg = "Approval token payload does not match the requested operation."
+            elif datetime.fromisoformat(row["expires_at"]) <= now:
+                conn.execute(
+                    "UPDATE approvals SET status = 'expired' WHERE id = ? AND status IN ('pending', 'confirmed')",
+                    (token,),
+                )
+                reason = "expired_approval_token"
+                msg = f"Approval token '{token}' has expired (TTL exceeded)."
+            elif row["status"] != "confirmed":
+                reason = f"approval_status_{row['status']}"
+                msg = (
+                    f"Approval token '{token}' is not confirmed (status='{row['status']}'). "
+                    "Explicit owner confirmation is required."
+                )
+            else:
+                updated = conn.execute(
+                    """
+                    UPDATE approvals
+                    SET status = 'inflight'
+                    WHERE id = ? AND status = 'confirmed'
+                    """,
+                    (token,),
+                )
+                if updated.rowcount != 1:
+                    reason = "already_inflight_or_consumed"
+                    msg = f"Approval token '{token}' is already in use or consumed."
+                else:
+                    reserved = dict(row)
+                    reserved["status"] = "inflight"
+
+        if reason:
+            self.record_audit(
+                actor=actor,
+                tool=expected_action,
+                access_level="gated",
+                target=target,
+                result=f"deny:{reason}",
+            )
+            raise ApprovalRequiredError(msg)
+
+        assert reserved is not None
+        try:
+            yield reserved
+        except Exception as exc:
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE approvals SET status = 'confirmed' WHERE id = ? AND status = 'inflight'",
+                    (token,),
+                )
+            self.record_audit(
+                actor=actor,
+                tool=expected_action,
+                access_level="gated",
+                target=target,
+                result=f"error:delivery_failed_token_preserved:{type(exc).__name__}",
+            )
+            raise
+
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE approvals SET status = 'consumed' WHERE id = ? AND status = 'inflight'",
+                (token,),
+            )
+        self.record_audit(
+            actor=actor,
+            tool=expected_action,
+            access_level="gated",
+            target=target,
+            result=f"ok:consumed:{token}",
+        )

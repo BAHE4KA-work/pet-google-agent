@@ -301,3 +301,136 @@ def test_tg_local_long_polling_advances_offset_and_answers_owner_callbacks(
     # Owner approval received via polling now unlocks gated channel publish
     pub = services.tg.publish_channel_draft(draft_id=draft["draft_id"], approval_id=approval_id)
     assert pub["status"] == "published"
+
+
+def test_whisper_transcriber_wired_in_services_and_transcribes_voice(
+    test_settings,
+    tg_transport: MockTelegramTransport,
+) -> None:
+    import httpx
+
+    from hub.services import build_services
+
+    def whisper_handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "http://whisper.local:8000/v1/audio/transcriptions"
+        assert b"OggS-real-sample" in request.content
+        return httpx.Response(200, json={"text": "Сдать лабораторную по сетям завтра"})
+
+    tg_transport.mock_files["voice_ok_1"] = (b"OggS-real-sample", "voice_ok_1.ogg")
+    cfg = test_settings.model_copy(
+        update={
+            "whisper_enabled": True,
+            "whisper_base_url": "http://whisper.local:8000",
+        }
+    )
+    svc = build_services(
+        settings=cfg,
+        tg_transport=tg_transport,
+        whisper_http_client=httpx.Client(transport=httpx.MockTransport(whisper_handler)),
+        migrate=True,
+    )
+    assert svc.tg.transcriber is not None
+
+    res = svc.tg.ingest_update(
+        {
+            "message": {
+                "message_id": 888,
+                "from": {"id": TEST_OWNER_TG_ID},
+                "chat": {"id": TEST_OWNER_TG_ID},
+                "voice": {"file_id": "voice_ok_1"},
+            }
+        }
+    )
+    assert res["transcription_error"] is None
+    assert res["item"]["text"] == "Сдать лабораторную по сетям завтра"
+    assert res["item"]["voice_file_id"] == "voice_ok_1"
+
+
+def test_poll_once_failed_expired_callback_does_not_stall_offset_and_webhook_answers_callbacks(
+    client: TestClient,
+    webhook_headers: dict[str, str],
+    services: HubServices,
+    tg_transport: MockTelegramTransport,
+) -> None:
+    from datetime import datetime, timedelta
+
+    draft = services.tg.create_channel_draft(text="Истекший черновик", actor="api")
+    expired_token = draft["approval_id"]
+    past_iso = (datetime.now(services.settings.tz) - timedelta(minutes=15)).isoformat(timespec="seconds")
+    with services.db.transaction() as conn:
+        conn.execute("UPDATE approvals SET expires_at = ? WHERE id = ?", (past_iso, expired_token))
+
+    tg_transport.pending_updates.extend(
+        [
+            {
+                "update_id": 600,
+                "callback_query": {
+                    "id": "cbq_expired",
+                    "from": {"id": TEST_OWNER_TG_ID},
+                    "data": f"approve:{expired_token}",
+                },
+            },
+            {
+                "update_id": 601,
+                "message": {
+                    "message_id": 777,
+                    "from": {"id": TEST_OWNER_TG_ID},
+                    "chat": {"id": TEST_OWNER_TG_ID},
+                    "text": "Следующее сообщение после ошибки",
+                },
+            },
+        ]
+    )
+
+    next_offset, results = services.tg.poll_once(offset=None, timeout=1)
+    assert next_offset == 602
+    assert len(results) == 2
+    assert results[0]["error"] == "ApprovalRequiredError"
+    assert results[1]["created"] is True
+    assert any(c["callback_query_id"] == "cbq_expired" for c in tg_transport.answered_callbacks)
+
+    # Webhook mode also calls answer_callback_query and handles task_ack:<id>
+    ack_resp = client.post(
+        "/tg/webhook",
+        json={
+            "callback_query": {
+                "id": "cbq_task_ack_42",
+                "from": {"id": TEST_OWNER_TG_ID},
+                "data": "task_ack:42",
+            }
+        },
+        headers=webhook_headers,
+    )
+    assert ack_resp.status_code == 200
+    assert ack_resp.json()["action"] == "task_ack"
+    assert ack_resp.json()["request_id"] == 42
+    assert any(c["callback_query_id"] == "cbq_task_ack_42" for c in tg_transport.answered_callbacks)
+
+
+def test_publish_channel_draft_delivery_failure_does_not_burn_approval_token(
+    services: HubServices,
+    tg_transport: MockTelegramTransport,
+) -> None:
+    import pytest
+
+    draft = services.tg.create_channel_draft(text="Важный релиз", actor="api")
+    approval_id = draft["approval_id"]
+    services.security.confirm_approval(approval_id, actor="owner")
+
+    orig_send = tg_transport.send_channel_post
+
+    def failing_send(*, channel: str, text: str):
+        raise RuntimeError("Telegram 502 Bad Gateway")
+
+    tg_transport.send_channel_post = failing_send  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="502"):
+        services.tg.publish_channel_draft(draft_id=draft["draft_id"], approval_id=approval_id)
+
+    # Token MUST remain 'confirmed' (not burned!)
+    assert services.security.get_approval(approval_id)["status"] == "confirmed"
+
+    # Once transport recovers, retry with the SAME token succeeds ONCE
+    tg_transport.send_channel_post = orig_send  # type: ignore[method-assign]
+    ok = services.tg.publish_channel_draft(draft_id=draft["draft_id"], approval_id=approval_id)
+    assert ok["status"] == "published"
+    assert services.security.get_approval(approval_id)["status"] == "consumed"

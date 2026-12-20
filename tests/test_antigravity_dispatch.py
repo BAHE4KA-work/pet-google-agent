@@ -204,3 +204,47 @@ def test_dispatch_telegram_prompt_and_mock_adapters(
 def test_validate_feature_branch_blocks_non_feat_branches(bad_branch: str) -> None:
     with pytest.raises(ValidationHubError):
         validate_feature_branch(bad_branch)
+
+
+def test_dispatch_delivery_failure_preserves_confirmed_approval_token(
+    services: HubServices,
+) -> None:
+    import httpx
+
+    from hub.modules.antigravity_dispatch import AntigravityDispatchService
+
+    attempts = {"n": 0}
+
+    def bridge_handler(_request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return httpx.Response(503, text="Bridge temporarily unavailable")
+        return httpx.Response(200, json={"accepted": True})
+
+    cfg = services.settings.model_copy(update={"local_bridge_url": "http://127.0.0.1:19999/hook"})
+    dispatch = AntigravityDispatchService(
+        cfg,
+        services.db,
+        services.security,
+        tg_gateway=services.tg,
+        http_client=httpx.Client(transport=httpx.MockTransport(bridge_handler)),
+    )
+    staged = dispatch.stage_tool_request(
+        title="Local bridge retry test",
+        problem="Verify token rollback on transient bridge error.",
+        target_module="dev_pulse",
+        channel="local_bridge",
+    )
+    token = staged["approval_token"]
+    services.security.confirm_approval(token, actor="owner")
+
+    # First attempt fails with 503 -> token MUST NOT be burned
+    with pytest.raises(httpx.HTTPStatusError):
+        dispatch.dispatch_tool_request(request_id=staged["id"], approval_token=token)
+    assert services.security.get_approval(token)["status"] == "confirmed"
+    assert dispatch.get_tool_request(staged["id"])["status"] == "approved"
+
+    # Second attempt succeeds -> token is now consumed and status is dispatched
+    ok = dispatch.dispatch_tool_request(request_id=staged["id"], approval_token=token)
+    assert ok["request"]["status"] == "dispatched"
+    assert services.security.get_approval(token)["status"] == "consumed"
