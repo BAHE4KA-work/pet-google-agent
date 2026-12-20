@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlparse
@@ -11,6 +12,8 @@ from zoneinfo import ZoneInfo
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 def normalize_email(address: str) -> str:
@@ -101,9 +104,6 @@ class Settings(BaseSettings):
     mail_mock_mode: bool = Field(default=False)
 
     mail_passwords_json: SecretStr | None = Field(default=None)
-    mail_account_1_password: SecretStr | None = Field(default=None)
-    mail_account_2_password: SecretStr | None = Field(default=None)
-    mail_account_3_password: SecretStr | None = Field(default=None)
 
     # Telegram Gateway
     tg_bot_token: SecretStr | None = Field(default=None)
@@ -178,7 +178,27 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"Mail account(s) [{blocked}] are in MAIL_BLOCKLIST and cannot be enabled in MAIL_ALLOWLIST."
             )
+
+        # Fail-fast validation of MAIL_PASSWORDS_JSON (no silent runtime JSONDecodeError)
+        password_map = self._parse_mail_passwords_json()
+        blocked_pw = set(password_map.keys()) & set(self.mail_blocklist)
+        if blocked_pw:
+            raise ValueError(
+                f"MAIL_PASSWORDS_JSON contains blocked account(s): {', '.join(sorted(blocked_pw))}."
+            )
         return self
+
+    @field_validator("github_dispatch_repo")
+    @classmethod
+    def _validate_github_dispatch_repo(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        if not GITHUB_REPO_RE.fullmatch(cleaned):
+            raise ValueError(
+                "GITHUB_DISPATCH_REPO must match 'owner/repo' (alphanumeric, '.', '_', '-')."
+            )
+        return cleaned
 
     @field_validator("whisper_base_url")
     @classmethod
@@ -212,32 +232,32 @@ class Settings(BaseSettings):
         # Fail-closed: empty allowlist denies every account
         return email in self.mail_allowlist
 
-    def _password_map(self) -> dict[str, str]:
+    def _parse_mail_passwords_json(self) -> dict[str, str]:
+        if self.mail_passwords_json is None:
+            return {}
+        raw_json = self.mail_passwords_json.get_secret_value().strip()
+        if not raw_json:
+            return {}
+        try:
+            parsed = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                "MAIL_PASSWORDS_JSON must be valid JSON object mapping email -> app password."
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("MAIL_PASSWORDS_JSON must be a JSON object mapping email -> password.")
         passwords: dict[str, str] = {}
-        # Positional slots aligned with MAIL_ALLOWLIST
-        slots = (
-            self.mail_account_1_password,
-            self.mail_account_2_password,
-            self.mail_account_3_password,
-        )
-        for account, secret in zip(self.mail_allowlist, slots, strict=False):
-            if secret is not None:
-                val = secret.get_secret_value().strip()
-                if val:
-                    passwords[account] = val
-
-        # Optional JSON map overrides/extends positional passwords
-        if self.mail_passwords_json is not None:
-            raw_json = self.mail_passwords_json.get_secret_value().strip()
-            if raw_json:
-                parsed = json.loads(raw_json)
-                if isinstance(parsed, dict):
-                    for k, v in parsed.items():
-                        email = normalize_email(str(k))
-                        val = str(v).strip()
-                        if email and val:
-                            passwords[email] = val
+        for k, v in parsed.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise ValueError("MAIL_PASSWORDS_JSON keys and values must be strings.")
+            email = normalize_email(k)
+            val = v.strip()
+            if email and val:
+                passwords[email] = val
         return passwords
+
+    def _password_map(self) -> dict[str, str]:
+        return self._parse_mail_passwords_json()
 
     def get_mail_password(self, account: str) -> str | None:
         email = normalize_email(account)

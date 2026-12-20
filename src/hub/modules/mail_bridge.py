@@ -303,6 +303,10 @@ class RawMailMessage:
     received_at: str
 
 
+class MissingMailPasswordError(RuntimeError):
+    """Raised when an allowlisted mailbox has no IMAP password configured."""
+
+
 class MailFetcher(Protocol):
     def fetch_since(
         self,
@@ -331,7 +335,7 @@ class ImapMailFetcher:
 
         password = self.settings.get_mail_password(account)
         if not password:
-            return []
+            raise MissingMailPasswordError(f"IMAP password is not configured for '{account}'.")
 
         messages: list[RawMailMessage] = []
         imap = imaplib.IMAP4_SSL(
@@ -564,19 +568,40 @@ class MailBridgeService:
 
     def _get_sync_cursor(self, account: str) -> tuple[int | None, int | None]:
         with self.db.connection() as conn:
-            row = conn.execute(
+            latest = conn.execute(
                 """
-                SELECT uid, uidvalidity
+                SELECT uidvalidity
                 FROM mail_messages
                 WHERE account = ? AND uid IS NOT NULL
-                ORDER BY uid DESC
+                ORDER BY synced_at DESC, id DESC
                 LIMIT 1
                 """,
                 (account,),
             ).fetchone()
-        if row is None:
-            return (None, None)
-        return (int(row["uid"]), int(row["uidvalidity"]) if row["uidvalidity"] is not None else None)
+            if latest is None:
+                return (None, None)
+            uidvalidity = int(latest["uidvalidity"]) if latest["uidvalidity"] is not None else None
+            if uidvalidity is not None:
+                row = conn.execute(
+                    """
+                    SELECT MAX(uid) AS max_uid
+                    FROM mail_messages
+                    WHERE account = ? AND uidvalidity = ?
+                    """,
+                    (account, uidvalidity),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT MAX(uid) AS max_uid
+                    FROM mail_messages
+                    WHERE account = ? AND uidvalidity IS NULL
+                    """,
+                    (account,),
+                ).fetchone()
+        if row is None or row["max_uid"] is None:
+            return (None, uidvalidity)
+        return (int(row["max_uid"]), uidvalidity)
 
     def sync(self, *, accounts: list[str] | None = None, actor: str = "api") -> dict[str, Any]:
         target_accounts = self._resolve_accounts(accounts, actor=actor, tool="mail_sync")
@@ -597,15 +622,27 @@ class MailBridgeService:
                     last_uid=last_uid,
                     last_uidvalidity=last_uidvalidity,
                 )
+            except MissingMailPasswordError:
+                errors.append({"account": account, "error": "missing_password"})
+                per_account[account] = {"status": "missing_password", "added": 0, "skipped_dups": 0}
+                self.security.record_audit(
+                    actor=actor,
+                    tool="mail_sync",
+                    access_level="read-only",
+                    target=account,
+                    result="error:missing_password",
+                )
+                continue
             except Exception as exc:
-                errors.append({"account": account, "error": str(exc)})
+                err_code = type(exc).__name__
+                errors.append({"account": account, "error": err_code})
                 per_account[account] = {"status": "error", "added": 0, "skipped_dups": 0}
                 self.security.record_audit(
                     actor=actor,
                     tool="mail_sync",
                     access_level="read-only",
                     target=account,
-                    result=f"error:{type(exc).__name__}",
+                    result=f"error:{err_code}",
                 )
                 continue
 
@@ -729,7 +766,7 @@ class MailBridgeService:
         items: list[dict[str, Any]] = []
         for row in rows:
             sender_l = str(row["sender"]).lower()
-            is_muted = bool(row["is_muted"]) or any(m in sender_l for m in muted_senders if m)
+            is_muted = any(m in sender_l for m in muted_senders if m)
             items.append(
                 {
                     "id": int(row["id"]),
@@ -772,6 +809,10 @@ class MailBridgeService:
         self.security.validate_mail_account(row["account"], actor=actor, tool="mail_get_message")
 
         clean_text = sanitize_email_body(row["body_text"])
+        muted_senders = [
+            str(s).lower() for s in self.rules.get_effective(actor="system").get("muted_senders", [])
+        ]
+        live_muted = any(m in str(row["sender"]).lower() for m in muted_senders if m)
         self.security.record_audit(
             actor=actor,
             tool="mail_get_message",
@@ -790,5 +831,5 @@ class MailBridgeService:
             "received_at": row["received_at"],
             "category": row["category"],
             "confidence": float(row["confidence"]),
-            "is_muted": bool(row["is_muted"]),
+            "is_muted": live_muted,
         }

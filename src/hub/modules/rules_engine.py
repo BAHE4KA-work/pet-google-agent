@@ -224,6 +224,17 @@ class RulesEngineService:
                 """,
                 (clean_key, scope.strip() or "global", value_json, mode, now_iso),
             )
+            # Keep cached mail_messages.is_muted synchronized when muted_senders changes
+            if clean_key == "muted_senders" and isinstance(value, list):
+                muted_lower = [str(m).strip().lower() for m in value if str(m).strip()]
+                mail_rows = conn.execute("SELECT id, sender FROM mail_messages").fetchall()
+                for mr in mail_rows:
+                    sender_l = str(mr["sender"]).lower()
+                    flag = 1 if any(m in sender_l for m in muted_lower) else 0
+                    conn.execute(
+                        "UPDATE mail_messages SET is_muted = ? WHERE id = ?",
+                        (flag, mr["id"]),
+                    )
 
         self.security.record_audit(
             actor=actor,

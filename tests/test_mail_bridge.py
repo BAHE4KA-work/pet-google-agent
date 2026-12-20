@@ -204,3 +204,94 @@ def test_mail_sync_isolates_single_mailbox_timeout(services: HubServices) -> Non
     assert result["added"] == 2
     assert len(result["errors"]) == 1
     assert result["errors"][0]["account"] == failing_account
+
+
+def test_mail_missing_password_reports_explicit_status_not_ok(services: HubServices) -> None:
+    from hub.modules.mail_bridge import ImapMailFetcher
+
+    cfg = services.settings.model_copy(update={"mail_mock_mode": False, "mail_passwords_json": None})
+    bridge = MailBridgeService(
+        cfg,
+        services.db,
+        services.security,
+        services.rules,
+        fetcher=ImapMailFetcher(cfg),
+    )
+    res = bridge.sync(accounts=[TEST_ALLOWED_ACCOUNTS[0]], actor="test")
+    assert res["partial"] is True
+    assert res["per_account"][TEST_ALLOWED_ACCOUNTS[0]]["status"] == "missing_password"
+    assert res["errors"][0]["error"] == "missing_password"
+
+
+def test_mail_sync_cursor_respects_uidvalidity_change(services: HubServices) -> None:
+    account = TEST_ALLOWED_ACCOUNTS[0]
+    with services.db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO mail_messages (
+                account, msg_id, uid, uidvalidity, sender, subject, snippet, body_text,
+                category, confidence, is_muted, received_at, synced_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                account, "<old-uidv@example.com>", 500, 1000, "a@example.com", "old", "old", "old",
+                "noise", 0.6, 0, "2026-12-18T10:00:00+03:00", "2026-12-18T10:00:00+03:00",
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO mail_messages (
+                account, msg_id, uid, uidvalidity, sender, subject, snippet, body_text,
+                category, confidence, is_muted, received_at, synced_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                account, "<new-uidv@example.com>", 7, 2000, "b@example.com", "new", "new", "new",
+                "noise", 0.6, 0, "2026-12-19T10:00:00+03:00", "2026-12-19T10:00:00+03:00",
+            ),
+        )
+
+    last_uid, last_uidvalidity = services.mail._get_sync_cursor(account)
+    assert last_uidvalidity == 2000
+    assert last_uid == 7
+
+
+def test_mail_unmuting_sender_resets_cached_is_muted(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    owner_headers: dict[str, str],
+) -> None:
+    client.post("/mail/sync", json={}, headers=auth_headers)
+    before = client.get("/mail/messages", headers=auth_headers).json()["items"]
+    twitch = next(m for m in before if "twitch.tv" in m["from"].lower())
+    assert twitch["is_muted"] is True
+
+    # Owner approves clearing muted_senders
+    apr = client.post(
+        "/approvals/request",
+        json={
+            "action": "rules_set",
+            "payload": {"key": "muted_senders", "scope": "mail", "mode": "deny", "value": []},
+        },
+        headers=auth_headers,
+    ).json()
+    assert client.post(f"/approvals/{apr['id']}/confirm", headers=owner_headers).status_code == 200
+    res = client.post(
+        "/rules/set",
+        json={
+            "key": "muted_senders",
+            "scope": "mail",
+            "mode": "deny",
+            "value": [],
+            "confirm_token": apr["id"],
+        },
+        headers=auth_headers,
+    )
+    assert res.status_code == 200
+
+    after = client.get("/mail/messages", headers=auth_headers).json()["items"]
+    twitch_after = next(m for m in after if m["id"] == twitch["id"])
+    assert twitch_after["is_muted"] is False
+
+    detail_after = client.get(f"/mail/messages/{twitch['id']}", headers=auth_headers).json()
+    assert detail_after["is_muted"] is False

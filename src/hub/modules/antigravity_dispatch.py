@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
-from hub.config import Settings
+from hub.config import GITHUB_REPO_RE, Settings
 from hub.db import Database
 from hub.modules.tg_gateway import TelegramGatewayService
 from hub.security import (
@@ -30,6 +31,24 @@ VALID_DISPATCH_CHANNELS: frozenset[str] = frozenset(
 VALID_PRIORITIES: frozenset[str] = frozenset({"low", "medium", "high", "critical"})
 
 _BRANCH_PATTERN = re.compile(r"^feat/[a-z0-9][a-z0-9\-_]{1,60}$")
+_PR_PATH_PATTERN = re.compile(r"^/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+/?$")
+_GENERIC_TOKEN_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|hf_[A-Za-z0-9]{10,}|"
+    r"AIza[A-Za-z0-9_\-]{20,}|\d{8,12}:[A-Za-z0-9_\-]{20,})\b"
+)
+
+
+def validate_pr_url(pr_url: str) -> str:
+    """Validate that pr_url is a strict HTTPS GitHub pull request URL."""
+    cleaned = pr_url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https":
+        raise ValidationHubError("pr_url must use the https:// scheme.")
+    if (parsed.hostname or "").lower() not in {"github.com", "www.github.com"}:
+        raise ValidationHubError("pr_url must point to github.com.")
+    if not _PR_PATH_PATTERN.fullmatch(parsed.path):
+        raise ValidationHubError("pr_url path must match '/<owner>/<repo>/pull/<number>'.")
+    return cleaned
 
 # Basic Cyrillic -> Latin transliteration for readable git branch & spec file slugs
 _CYRILLIC_MAP: dict[str, str] = {
@@ -122,8 +141,18 @@ class AntigravityDispatchService:
     def _scrub_secrets(self, text: str) -> str:
         scrubbed = text
         for secret in self._active_secret_values():
-            if secret in scrubbed:
-                scrubbed = scrubbed.replace(secret, "[REDACTED_SECRET]")
+            variants = {
+                secret,
+                quote(secret, safe=""),
+                base64.b64encode(secret.encode("utf-8")).decode("ascii"),
+                base64.b64encode(secret.encode("utf-8")).decode("ascii").rstrip("="),
+                base64.urlsafe_b64encode(secret.encode("utf-8")).decode("ascii"),
+                base64.urlsafe_b64encode(secret.encode("utf-8")).decode("ascii").rstrip("="),
+            }
+            for variant in sorted(variants, key=len, reverse=True):
+                if len(variant) >= 8 and variant in scrubbed:
+                    scrubbed = scrubbed.replace(variant, "[REDACTED_SECRET]")
+        scrubbed = _GENERIC_TOKEN_RE.sub("[REDACTED_SECRET]", scrubbed)
         return scrubbed
 
     def _unique_slug(self, base_slug: str) -> str:
@@ -381,7 +410,11 @@ class AntigravityDispatchService:
             else ""
         )
         repo = self.settings.github_dispatch_repo.strip()
-        if token and repo and "/" in repo:
+        if token and repo:
+            if not GITHUB_REPO_RE.fullmatch(repo):
+                raise ValidationHubError(
+                    "GITHUB_DISPATCH_REPO must match 'owner/repo' format."
+                )
             url = f"https://api.github.com/repos/{repo}/issues"
             headers = {
                 "Authorization": f"Bearer {token}",
@@ -546,6 +579,7 @@ class AntigravityDispatchService:
         summary: str,
         actor: str = "api",
     ) -> dict[str, Any]:
+        valid_pr_url = validate_pr_url(pr_url)
         with self.db.connection() as conn:
             row = conn.execute(
                 "SELECT id, slug, status FROM tool_requests WHERE id = ?",
@@ -566,7 +600,7 @@ class AntigravityDispatchService:
                 SET status = 'done', pr_url = ?, summary = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (pr_url.strip(), summary.strip(), now_iso, request_id),
+                (valid_pr_url, summary.strip(), now_iso, request_id),
             )
             updated = conn.execute(
                 "SELECT * FROM tool_requests WHERE id = ?",
